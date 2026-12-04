@@ -205,6 +205,4 @@ class LevelEDataBase(DataBaseMixins):
                 )
                 self.add_entry(entry)
             except:
-                logger.exception(
-                    f"Error while creating engineering file. Skipping."
-                )
+                logger.exception(f"Error while creating engineering file. Skipping.")
