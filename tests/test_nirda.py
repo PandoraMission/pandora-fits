@@ -88,3 +88,55 @@ def test_nirda_complete_integrations(
 ):
     header = nirda_header(integrations, frmsacq, groups_averaged)
     assert get_nirda_acqd_ints(header, nframes) == expected
+
+
+def test_difference_sample_corrects_nonlinearity():
+    # Two groups of 4 averaged reads: 1 drop after the reset, 16 between the
+    # groups, so the groups sit 3.5 and 23.5 frames after the reset.
+    frame = 0.237
+    header = fits.Header(
+        [
+            ("CORSTIME", 842115335),
+            ("FINETIME", 0),
+            ("FRMTIME", frame * 1000),
+            ("EXPOSRES", 1),
+            ("INTEGRTS", 2),
+            ("GRPS", 2),
+            ("READS", 4),
+            ("GRPSAVGD", 1),
+            ("RESETS1", 253),
+            ("RESETS2", 1),
+            ("DROPS1", 1),
+            ("DROPS2", 16),
+            ("DROPS3", 0),
+            ("FRMSEXP", 16),
+            ("FRMSACQ", 16),
+        ]
+    )
+    beta = pf.NIRDAReference.get_nonlin_parameters()["beta"].value
+    rate = np.array([[10.0, 300.0], [1000.0, 2000.0]])
+    times = np.array([3.5, 23.5]) * frame
+    signal = rate * times[:, None, None]
+    measured = 10000 + signal - beta * signal**2
+    data = np.round(np.concatenate([measured, measured])).astype(np.uint16)
+
+    def level0():
+        return NIRDALevel0HDUList(
+            fits.HDUList(
+                [
+                    fits.PrimaryHDU(header=header.copy()),
+                    fits.ImageHDU(data, name="SCIENCE"),
+                ]
+            ),
+            validate=False,
+        )
+
+    raw = level0().difference_sample(linearize=False)
+    assert raw[0].header["NLBETA"] == 0
+    # Without the correction the rate is low by beta r (t1 + t2).
+    expected_raw = rate * (1 - beta * rate * times.sum())
+    assert np.allclose(raw["SCIENCE"].data, expected_raw, atol=0.2)
+
+    linear = level0().difference_sample()
+    assert linear[0].header["NLBETA"] == beta
+    assert np.allclose(linear["SCIENCE"].data, rate, atol=0.2)

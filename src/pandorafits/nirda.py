@@ -160,6 +160,47 @@ class NIRDALevel0HDUList(PandoraHDUList):
             )
         )
 
+    def _linearize(self, rate, ramp_time_sum, linearize=True):
+        """Classical nonlinearity correction of difference rates.
+
+        The resultants measure S - beta S^2 of the signal S above the reset
+        level. For a constant rate r, the rate between two resultants at
+        times t_a and t_b after the reset is R = r - beta s r^2, with
+        s = t_a + t_b, so r = 2 R / (1 + sqrt(1 - 4 beta s R)). R is the
+        total rate (star, sky and dark), so this runs before any background
+        subtraction. Rates too high for a root (over ~15,000 DN/s, i.e.
+        saturated) are doubled.
+
+        Parameters
+        ----------
+        rate : np.ndarray
+            Difference rates in DN / s, (frames, rows, columns).
+        ramp_time_sum : np.ndarray
+            t_a + t_b of each rate in seconds, (frames,), as ramp times
+            (``EXPTIME``: from the start of the first read). The dropped
+            frames after the reset (``DROPS1``) are added here.
+        linearize : bool
+            Apply the correction; when False only ``NLBETA`` = 0 is set.
+
+        Returns
+        -------
+        np.ndarray
+            Linearized rates.
+        """
+        hdr = self[0].header
+        beta = 0.0
+        if linearize:
+            beta = self.reference.get_nonlin_parameters()["beta"]
+            beta = beta.to_value(1 / u.adu)
+            drop_time = hdr["DROPS1"] * hdr["FRMTIME"] / 1000
+            time_sum = np.asarray(ramp_time_sum) + 2 * drop_time
+            discriminant = 1 - 4 * beta * time_sum[:, None, None] * rate
+            rate = 2 * rate / (1 + np.sqrt(np.clip(discriminant, 0, None)))
+            hdr["COMMENT"] = "Applied nonlinearity."
+            logger.info("Applied nonlinearity.")
+        hdr["NLBETA"] = (beta, "[1/DN] nonlinearity coefficient applied")
+        return rate
+
     def fix(self):
         if self.fixed:
             return self
@@ -245,7 +286,14 @@ class NIRDALevel0HDUList(PandoraHDUList):
                 return True
         return False
 
-    def fowler_sample(self):
+    def fowler_sample(self, linearize=True):
+        """Rates from the first and last resultant of each integration.
+
+        Parameters
+        ----------
+        linearize : bool
+            Correct the classical nonlinearity (`_linearize`).
+        """
         if self.collapsed:
             return self
         if not self.fixed:
@@ -272,12 +320,18 @@ class NIRDALevel0HDUList(PandoraHDUList):
                 d = self["SCIENCE"].data.astype(float)[:, 0, :]
 
         hdr1 = self[1].header
-        self._update_data(
+        unit = u.Quantity(1, self["EXPTIME"].header["unit"])
+        rate = (
             ((d[:, -1] - d[:, 0]) * u.count)
-            / (
-                (exptime[:, -1] - exptime[:, 0])[:, None, None]
-                * u.Quantity(1, self["EXPTIME"].header["unit"])
-            ),
+            / ((exptime[:, -1] - exptime[:, 0])[:, None, None] * unit)
+        ).to(u.count / u.s)
+        rate = self._linearize(
+            rate.value,
+            ((exptime[:, -1] + exptime[:, 0]) * unit).to_value(u.s),
+            linearize,
+        )
+        self._update_data(
+            rate * u.count / u.s,
             # Midpoint of the two resultants that are differenced.
             Time((t[:, 0] + t[:, -1]) / 2, format="jd"),
             (exptime[:, -1] - exptime[:, 0])
@@ -289,7 +343,14 @@ class NIRDALevel0HDUList(PandoraHDUList):
         logger.info("Fowlered sampled NIRDA file.")
         return self
 
-    def difference_sample(self):
+    def difference_sample(self, linearize=True):
+        """Rates from each pair of consecutive resultants.
+
+        Parameters
+        ----------
+        linearize : bool
+            Correct the classical nonlinearity (`_linearize`).
+        """
         if self.collapsed:
             return self
         if not self.fixed:
@@ -304,25 +365,31 @@ class NIRDALevel0HDUList(PandoraHDUList):
             d = np.diff(self["SCIENCE"].data.astype(float), axis=2)[a]
             t = ((resultant_time[:, :, :-1] + resultant_time[:, :, 1:]) / 2)[a]
             exptime = np.diff(self["EXPTIME"].data, axis=2)[a]
+            ramp = self["EXPTIME"].data
+            ramp_sum = (ramp[:, :, :-1] + ramp[:, :, 1:])[a]
             i = self["INTEGRATION"].data[:, :, 1:][a]
         elif hdr["GRPS"] > 1:
             a = np.ones((shape[0], shape[1] - 1, shape[2]), bool)
             d = np.diff(self["SCIENCE"].data.astype(float), axis=1)[a]
             t = ((resultant_time[:, :-1, :] + resultant_time[:, 1:, :]) / 2)[a]
             exptime = np.diff(self["EXPTIME"].data, axis=1)[a]
+            ramp = self["EXPTIME"].data
+            ramp_sum = (ramp[:, :-1, :] + ramp[:, 1:, :])[a]
             i = self["INTEGRATION"].data[:, 1:, :][a]
         else:
             raise ValueError(
                 "Can not difference sample when integrations contain a single resultant read frame."
             )
         hdr1 = self[1].header
+        unit = u.Quantity(1, self["EXPTIME"].header["unit"])
+        rate = (d * u.count / (exptime[:, None, None] * unit)).to(
+            u.count / u.s
+        )
+        rate = self._linearize(
+            rate.value, (ramp_sum * unit).to_value(u.s), linearize
+        )
         self._update_data(
-            d
-            * u.count
-            / (
-                exptime[:, None, None]
-                * u.Quantity(1, self["EXPTIME"].header["unit"])
-            ),
+            rate * u.count / u.s,
             Time(t, format="jd"),
             exptime * u.Quantity(1, self["EXPTIME"].header["unit"]),
             i,
