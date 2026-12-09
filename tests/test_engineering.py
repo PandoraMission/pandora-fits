@@ -4,6 +4,8 @@ import json
 # Third-party
 import numpy as np
 import pandas as pd
+import pytest
+from astropy.table import Table
 from astropy.time import Time
 
 # First-party/Local
@@ -140,7 +142,26 @@ def test_engineering_database_joins_exports(tmp_path, monkeypatch):
         assert list(table[column]) == [1, 2]
 
 
-def test_level_e_file_is_tai(tmp_path, monkeypatch):
+@pytest.fixture
+def telemetry_folder(tmp_path, monkeypatch):
+    """Day folder of telemetry exports, with both databases in tmp_path."""
+    monkeypatch.setattr(engineering, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        PayloadDataBase, "db_path", str(tmp_path / "payload.db")
+    )
+    monkeypatch.setattr(
+        EngineeringDataBase, "db_path", str(tmp_path / "engineering.db")
+    )
+    return tmp_path / "engineering_data" / "2026-09-05"
+
+
+def ingest():
+    for database in [EngineeringDataBase, PayloadDataBase]:
+        with database() as db:
+            db.crawl_and_add()
+
+
+def test_level_e_file_is_tai(telemetry_folder):
     # Packets at TAI 00:00:37-39 are UTC 00:00:00-02 (TAI - UTC = 37 s).
     # Every column is filled, as in real exports.
     def packets(database):
@@ -153,22 +174,13 @@ def test_level_e_file_is_tai(tmp_path, monkeypatch):
             for second in range(3)
         ]
 
-    folder = tmp_path / "engineering_data" / "2026-09-05"
+    folder = telemetry_folder
     write_export(folder, "PayloadTelemetry.json", packets(PayloadDataBase))
     write_export(folder, JSONS[0], packets(EngineeringDataBase))
     for name in JSONS[1:]:
         write_export(folder, name, [("2026-09-05T00:00:37.000", {name: 1})])
-    monkeypatch.setattr(engineering, "DATA_DIR", str(tmp_path))
-    monkeypatch.setattr(
-        PayloadDataBase, "db_path", str(tmp_path / "payload.db")
-    )
-    monkeypatch.setattr(
-        EngineeringDataBase, "db_path", str(tmp_path / "engineering.db")
-    )
-    with EngineeringDataBase() as db:
-        db.crawl_and_add()
+    ingest()
     with PayloadDataBase() as db:
-        db.crawl_and_add()
         # A UTC window selects by TAI: only the first two packets.
         utc = Time(["2026-09-05T00:00:00", "2026-09-05T00:00:01.5"])
         table = db.to_pandas(time_range=utc)
@@ -182,3 +194,32 @@ def test_level_e_file_is_tai(tmp_path, monkeypatch):
     assert len(hdulist["PAYLOAD"].data) == 3
     tai = Time("2026-09-05T00:00:37", scale="tai").jd
     assert np.isclose(hdulist["PAYLOAD"].data["jd"][0], tai, rtol=0, atol=1e-8)
+
+
+def test_level_e_file_with_empty_columns(telemetry_folder, tmp_path):
+    # Most columns have no values in the window: they keep their types.
+    folder = telemetry_folder
+    write_export(
+        folder,
+        "PayloadTelemetry.json",
+        payload_packets("2026-09-05", 125.0),
+    )
+    for name in JSONS:
+        write_export(folder, name, [("2026-09-05T00:00:37.000", {name: 1})])
+    ingest()
+    get_engineering_fits(
+        Time(["2026-09-05T00:00:00", "2026-09-05T00:00:05"])
+    ).writeto(tmp_path / "levele.fits")
+    payload = Table.read(tmp_path / "levele.fits", hdu="PAYLOAD")
+    assert list(payload["pldCceTemperatureColdTip2"]) == [125, 126, 127]
+    assert list(payload["pldPduErrorCode"]) == [0, 1, 2]
+    assert payload["pldPduErrorCode"].dtype.kind == "i"
+    # Missing values: NaN for FLOAT columns, TNULL for INT ones; astropy
+    # reads both as masked.
+    assert payload["pldCceTemperatureColdTip1"].dtype.kind == "f"
+    assert payload["pldCceTemperatureColdTip1"].mask.all()
+    assert payload["pldTcuErrorCode"].dtype.kind == "i"
+    assert payload["pldTcuErrorCode"].mask.all()
+    engineering_table = Table.read(tmp_path / "levele.fits", hdu="ENGINEERING")
+    assert len(engineering_table) == 1
+    assert engineering_table["attStatus"].mask.all()

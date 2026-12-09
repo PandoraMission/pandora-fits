@@ -24,6 +24,8 @@ JSONS = [
     "Sada.json",
     "Tracker.json",
 ]
+# pandas dtypes of the SQL column types; INT is nullable.
+SQL_DTYPES = {"FLOAT": "float64", "INT": "Int64"}
 
 
 def _read_telemetry_json(filename):
@@ -191,10 +193,20 @@ class EngineeringDataBase(DataBaseMixins):
 
         ``time_range`` floats are TAI JDs; ``Time`` objects and strings are
         converted to TAI, so UTC times select the right packets.
+
+        Columns have their SQL types even when every value is missing
+        (``FLOAT`` as float with NaN, ``INT`` as nullable integers), so the
+        table can always be written to FITS.
         """
         if time_range is not None:
             time_range = [_tai_jd(time) for time in time_range]
-        return super().to_pandas(time_range=time_range, **kwargs)
+        df = super().to_pandas(time_range=time_range, **kwargs)
+        dtypes = {
+            column: SQL_DTYPES[sql_type.split()[0]]
+            for column, sql_type in self._sql_key_dict.items()
+            if column in df.columns
+        }
+        return df.astype(dtypes)
 
     def _rows(self, df):
         """Table rows in this database's column order, as Python values."""
@@ -286,8 +298,8 @@ class PayloadDataBase(EngineeringDataBase):
         "pldTcuErrorCode": "INT",
         "pldCceMotorControlSmStatus": "INT",
         "pldCceTemperatureCompressorReject": "FLOAT",
-        "pldCceVoltageMotor1": "INT",
-        "pldCceVoltageMotor2": "INT",
+        "pldCceVoltageMotor1": "FLOAT",
+        "pldCceVoltageMotor2": "FLOAT",
         "pldCceTemperatureColdTip1": "FLOAT",
         "pldCceTemperatureColdTip2": "FLOAT",
     }
