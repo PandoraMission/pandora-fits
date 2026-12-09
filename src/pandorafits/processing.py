@@ -153,11 +153,14 @@ class ProcessingMixins:
         logger.info("Dividing flat")
 
         def apply_flat(x, y):
-            k = (x != 0).any(axis=0) & (y != 0).any(axis=0)
+            # Pixels with data, and a nonzero flat in every frame.
+            k = (x != 0).any(axis=0)
             x2 = deepcopy(x)
             if y.ndim == 2:
+                k &= y != 0
                 x2[:, k] /= y[k]
             else:
+                k &= (y != 0).all(axis=0)
                 x2[:, k] /= y[:, k]
             return x2
 
@@ -649,6 +652,9 @@ class ProcessingMixins:
 
         elif "NIRDALevel1HDUList" in new.__class__.__name__:
             new = new.difference_sample()
+            # The sky and the star are both flat fielded, so the flat comes
+            # before BACKGROUND.
+            new._divide_flat()
             new._append_vectors()
             # vectors update wcs
             new._append_wcs()

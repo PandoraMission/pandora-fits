@@ -90,15 +90,18 @@ def test_nirda_complete_integrations(
     assert get_nirda_acqd_ints(header, nframes) == expected
 
 
-def test_difference_sample_corrects_nonlinearity():
-    # Two groups of 4 averaged reads: 1 drop after the reset, 16 between the
-    # groups, so the groups sit 3.5 and 23.5 frames after the reset.
-    frame = 0.237
+FRAME_SECONDS = 0.237
+
+
+def flight_level0(data, column=1737, row=959):
+    """Level 0 with the flight readout of two integrations: two groups of 4
+    averaged reads, 1 drop after the reset and 16 between the groups, so
+    the groups sit 3.5 and 23.5 frames after the reset."""
     header = fits.Header(
         [
             ("CORSTIME", 842115335),
             ("FINETIME", 0),
-            ("FRMTIME", frame * 1000),
+            ("FRMTIME", FRAME_SECONDS * 1000),
             ("EXPOSRES", 1),
             ("INTEGRTS", 2),
             ("GRPS", 2),
@@ -111,32 +114,55 @@ def test_difference_sample_corrects_nonlinearity():
             ("DROPS3", 0),
             ("FRMSEXP", 16),
             ("FRMSACQ", 16),
+            ("ROISTRTX", column),
+            ("ROISTRTY", row),
+            ("ROISIZEX", data.shape[-1]),
+            ("ROISIZEY", data.shape[-2]),
         ]
     )
-    beta = pf.NIRDAReference.get_nonlin_parameters()["beta"].value
-    rate = np.array([[10.0, 300.0], [1000.0, 2000.0]])
-    times = np.array([3.5, 23.5]) * frame
+    return NIRDALevel0HDUList(
+        fits.HDUList(
+            [
+                fits.PrimaryHDU(header=header),
+                fits.ImageHDU(data, name="SCIENCE"),
+            ]
+        ),
+        validate=False,
+    )
+
+
+def ramp_groups(rate, beta=0.0):
+    """Two integrations of the two group means of a constant ``rate``."""
+    times = np.array([3.5, 23.5]) * FRAME_SECONDS
     signal = rate * times[:, None, None]
     measured = 10000 + signal - beta * signal**2
-    data = np.round(np.concatenate([measured, measured])).astype(np.uint16)
+    return np.round(np.concatenate([measured, measured])).astype(np.uint16)
 
-    def level0():
-        return NIRDALevel0HDUList(
-            fits.HDUList(
-                [
-                    fits.PrimaryHDU(header=header.copy()),
-                    fits.ImageHDU(data, name="SCIENCE"),
-                ]
-            ),
-            validate=False,
-        )
 
-    raw = level0().difference_sample(linearize=False)
+def test_difference_sample_corrects_nonlinearity():
+    beta = pf.NIRDAReference.get_nonlin_parameters()["beta"].value
+    rate = np.array([[10.0, 300.0], [1000.0, 2000.0]])
+    data = ramp_groups(rate, beta)
+
+    raw = flight_level0(data).difference_sample(linearize=False)
     assert raw[0].header["NLBETA"] == 0
     # Without the correction the rate is low by beta r (t1 + t2).
-    expected_raw = rate * (1 - beta * rate * times.sum())
+    time_sum = 27 * FRAME_SECONDS
+    expected_raw = rate * (1 - beta * rate * time_sum)
     assert np.allclose(raw["SCIENCE"].data, expected_raw, atol=0.2)
 
-    linear = level0().difference_sample()
+    linear = flight_level0(data).difference_sample()
     assert linear[0].header["NLBETA"] == beta
     assert np.allclose(linear["SCIENCE"].data, rate, atol=0.2)
+
+
+def test_divide_flat_uses_the_window_flat():
+    rate = np.full((3, 4), 1000.0)
+    column, row = 1760, 1000
+    hdulist = flight_level0(ramp_groups(rate), column, row)
+    hdulist = hdulist.difference_sample(linearize=False)
+    hdulist._divide_flat()
+    flat = pf.NIRDAReference.get_flat()[row : row + 3, column : column + 4]
+    assert not np.allclose(flat, 1)
+    assert np.allclose(hdulist["SCIENCE"].data, rate / flat, rtol=1e-3)
+    assert "Applied flat." in hdulist[0].header["COMMENT"]
