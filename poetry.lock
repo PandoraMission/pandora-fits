@@ -5349,14 +5349,14 @@ sparse3d = ">=1.2.10"
 
 [[package]]
 name = "pandoraref"
-version = "2.9.1"
+version = "2.9.3"
 description = ""
 optional = false
 python-versions = "<3.13,>=3.9"
 groups = ["main", "dev"]
 files = [
-    {file = "pandoraref-2.9.1-py3-none-any.whl", hash = "sha256:a1bcd19f200e2ac5f3d34ee18f09e97ac3653fc4d96ac6484705a59707c43a4a"},
-    {file = "pandoraref-2.9.1.tar.gz", hash = "sha256:d4129922f4bd7a2075559a5c40b2c476bf13870c6a60e8d9ec4c0f156f0a1a6d"},
+    {file = "pandoraref-2.9.3-py3-none-any.whl", hash = "sha256:678934f9ad63dfb3c35f61897605841027f71ff36e82131a2e0b9f5f1b0c8db1"},
+    {file = "pandoraref-2.9.3.tar.gz", hash = "sha256:d7fcfe63fa059982fd13d5dc543a1850de73970d22d6ee3287f23504ca54b6ff"},
 ]
 
 [package.dependencies]
@@ -5398,14 +5398,14 @@ tqdm = ">=4.60.1"
 
 [[package]]
 name = "pandoraspacecraft"
-version = "1.2.6"
+version = "1.3.1"
 description = ""
 optional = false
 python-versions = "<4.0,>=3.9"
 groups = ["main", "dev"]
 files = [
-    {file = "pandoraspacecraft-1.2.6-py3-none-any.whl", hash = "sha256:2190750dd394fcbf7dbde8c5bd3bebbb5ce7f89ea583b2579e3c319faa6029f2"},
-    {file = "pandoraspacecraft-1.2.6.tar.gz", hash = "sha256:2d17462c0781e00616dde3febd414867e05cad83bc2d523a9ae4579776fc5e74"},
+    {file = "pandoraspacecraft-1.3.1-py3-none-any.whl", hash = "sha256:7ce8d805e06f099f21afab28b980bc6916a992cf6df2fa1d5986a90d3c946dee"},
+    {file = "pandoraspacecraft-1.3.1.tar.gz", hash = "sha256:e94481ba30a3926df02a646b71deff01986eae9d699fd8c5d3ca288f7867d285"},
 ]
 
 [package.dependencies]
@@ -8332,4 +8332,4 @@ database = ["fitsio"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.9,<3.13"
-content-hash = "c101f1bc41e0ad24f4a2d45017636363848cdbb04a85a9c314f9d99b80905ca6"
+content-hash = "cb1f755b83732642c12537180cfea502d5896e96a355ee454821c528fabc1c6f"

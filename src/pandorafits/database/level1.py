@@ -9,6 +9,8 @@ from pathlib import Path
 
 # Third-party
 import numpy as np
+from astropy.io import fits
+from astropy.table import Table
 from astropy.time import Time
 
 from .. import CRSOFTVER, LEVEL0_DIR, LEVEL1_DIR, __version__, logger
@@ -44,7 +46,7 @@ class Level1DataBase(ArchiveDataBaseMixins, DataBaseMixins):
                 LEFT JOIN pointings AS dst
                         ON src.filename = dst.filename
                 WHERE (src.badchecksum = 0 AND src.baddatasum = 0)
-                    AND (dst.filename IS NULL OR dst.pfsoftver != "{__version__}");""",
+                    AND (dst.filename IS NULL);""",
         )
         nrows = self.cur.fetchone()[0]
         return nrows
@@ -67,10 +69,10 @@ class Level1DataBase(ArchiveDataBaseMixins, DataBaseMixins):
             LEFT JOIN pointings AS dst
                  ON src.filename = dst.filename
             WHERE (src.badchecksum = 0 AND src.baddatasum = 0)
-              AND (dst.filename IS NULL OR dst.pfsoftver != ?)
+              AND (dst.filename IS NULL)
         """
 
-        params = [__version__]
+        params = []  # [__version__]
 
         # Add LIMIT/OFFSET only if chunking
         if limit is not None:
@@ -192,11 +194,10 @@ class Level1DataBase(ArchiveDataBaseMixins, DataBaseMixins):
         paths = self.get_files_to_process(nchunks=nchunks, chunk=chunk)
         for path in paths:
             try:
-                self.add_entry(
-                    self.process(
-                        path,
-                    )
+                entry = self.process(
+                    path,
                 )
+                self.add_entry(entry)
             except:
                 logger.exception(
                     f"Error while increasing Level {self.level - 1} to Level {self.level} [{path}]. Skipping."
