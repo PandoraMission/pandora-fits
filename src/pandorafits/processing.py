@@ -663,6 +663,8 @@ class ProcessingMixins:
 
         new._append_aperture_extension()
         new._append_background()
+        if "NIRDALevel1HDUList" in new.__class__.__name__:
+            new._replace_temporal_outliers()
         new._inspect_file()
         new[0].header["PFSOFTV"] = __version__
         new[0].header["PRSOFTV"] = prversion

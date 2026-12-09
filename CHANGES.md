@@ -15,6 +15,7 @@ Notable changes to `pandorafits`, newest version first. Every change that affect
 - RA and roll are averaged on the circle (Level 0 database, `VECTORS`, WCS center); `target_sep` is the angular separation on the sky (changes `ONTARG`, `TARGTIME`).
 - NIRDA `SCIENCE` rates are corrected for the classical nonlinearity (pandoraref beta, 2.6e-6 /DN): about +1.7% at 1,000 ct/s and +0.17% at 100 ct/s. The new primary card `NLBETA` holds the beta applied; `difference_sample(linearize=False)` skips it.
 - NIRDA `SCIENCE` rates are divided by the pandoraref flat (Penguin 120 K, 0.8% pixel-to-pixel), before `BACKGROUND`. `_divide_flat` skips only zero flat pixels, not every column that holds one.
+- NIRDA `SCIENCE` values more than 7 sigma from their pixel's 7-frame running median (after removing `BACKGROUND`) are replaced by that median; the new primary card `NOUTLIER` counts them.
 - SOC report scores: `TARGCENT` replaced by `TCENT10`/`TCENT20`/`TCENT30`; `TARGCOMP` compares fractions; missing catalog values are written as -99 (magnitudes) or -1 (Teff, log g).
 
 ### Fixed

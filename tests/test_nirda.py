@@ -166,3 +166,35 @@ def test_divide_flat_uses_the_window_flat():
     assert not np.allclose(flat, 1)
     assert np.allclose(hdulist["SCIENCE"].data, rate / flat, rtol=1e-3)
     assert "Applied flat." in hdulist[0].header["COMMENT"]
+
+
+def test_replace_temporal_outliers():
+    # As many frames as a typical file, so the per-pixel scale is good.
+    rng = np.random.default_rng(3)
+    n_frames, n_rows, n_columns = 400, 3, 5
+    background = np.full((n_frames, n_rows), 100.0)
+    # A frame-wide jump in the background is not an outlier.
+    background[20] += 500
+    science = rng.normal(0, 2, (n_frames, n_rows, n_columns))
+    science += 1000 + background[:, :, None]
+    science[10, 1, 2] += 400
+    spike = np.zeros(science.shape, bool)
+    spike[10, 1, 2] = True
+    hdulist = NIRDALevel1HDUList(
+        fits.HDUList(
+            [
+                fits.PrimaryHDU(),
+                fits.ImageHDU(science.copy(), name="SCIENCE"),
+                fits.ImageHDU(background, name="BACKGROUND"),
+            ]
+        ),
+        validate=False,
+    )
+    hdulist._replace_temporal_outliers()
+    cleaned = hdulist["SCIENCE"].data
+    assert hdulist[0].header["NOUTLIER"] == 1
+    assert abs(cleaned[10, 1, 2] - 1100) < 10
+    assert np.array_equal(cleaned[~spike], science[~spike])
+    # A second call changes nothing.
+    hdulist._replace_temporal_outliers()
+    assert hdulist[0].header["NOUTLIER"] == 1

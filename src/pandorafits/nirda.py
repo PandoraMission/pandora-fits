@@ -90,6 +90,42 @@ def get_nirda_acqd_ints(hdr0, nframes=None):
     return int(acqd_ints)
 
 
+def running_median(cube, frames):
+    """Median of each pixel over ``frames`` consecutive frames.
+
+    The first and last frames are repeated at the edges, so the result has
+    the shape of ``cube``. Rows are processed one at a time to keep the
+    sliding windows small.
+
+    Parameters
+    ----------
+    cube : np.ndarray
+        (frames, rows, columns).
+    frames : int
+        Odd window width.
+
+    Returns
+    -------
+    np.ndarray
+        Running median, the shape of ``cube``.
+    """
+    half = frames // 2
+    padded = np.concatenate(
+        [
+            np.repeat(cube[:1], half, axis=0),
+            cube,
+            np.repeat(cube[-1:], half, axis=0),
+        ]
+    )
+    result = np.empty(cube.shape, float)
+    for row in range(cube.shape[1]):
+        windows = np.lib.stride_tricks.sliding_window_view(
+            padded[:, row], frames, axis=0
+        )
+        result[:, row] = np.median(windows, axis=-1)
+    return result
+
+
 def get_nirda_ramp_times(hdr):
     times = []
     for e in range(hdr["EXPOSRES"]):
@@ -599,6 +635,50 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
         )
         bkgaper = sky & (row_residual < 5 * sigma)
         return np.nanmedian(np.where(bkgaper, d, np.nan), axis=2)
+
+    def _replace_temporal_outliers(self, sigma=7.0, frames=7):
+        """Replace single-pixel outliers in time (cosmic rays, telegraph
+        jumps) with the pixel's running median.
+
+        Each pixel's rate minus its row's BACKGROUND is compared with its
+        running median over ``frames`` frames. Values further than
+        ``sigma`` robust standard deviations (of that pixel's residuals)
+        are replaced by the running median plus the background. Removing
+        the background first keeps frame-wide changes (scattered light, 1/f
+        row offsets) from counting as outliers. The cube keeps its shape and
+        QUALITY stays 2-D, so the number replaced goes to the ``NOUTLIER``
+        card.
+
+        Parameters
+        ----------
+        sigma : float
+            Threshold in robust standard deviations.
+        frames : int
+            Width of the running median, in frames.
+        """
+        hdr = self[0].header
+        if "Replaced temporal outliers." in hdr.get("COMMENT", []):
+            logger.warning("Temporal outliers were already replaced.")
+            return
+        logger.info("Replacing temporal outliers")
+        science = self["SCIENCE"].data.astype(float)
+        background = np.zeros(science.shape[:2])
+        if "BACKGROUND" in self:
+            background = self["BACKGROUND"].data
+        background = np.broadcast_to(background[:, :, None], science.shape)
+        residual = science - background
+        running = running_median(residual, frames)
+        deviation = residual - running
+        scale = 1.4826 * np.median(np.abs(deviation), axis=0)
+        threshold = sigma * np.where(scale > 0, scale, np.inf)
+        outliers = np.abs(deviation) > threshold
+        science[outliers] = (running + background)[outliers]
+        self["SCIENCE"].data = science
+        hdr["NOUTLIER"] = (
+            int(outliers.sum()),
+            "temporal outliers replaced in SCIENCE",
+        )
+        hdr["COMMENT"] = "Replaced temporal outliers."
 
     def __to_l2__(self):
         return NIRDALevel2HDUList(self)
