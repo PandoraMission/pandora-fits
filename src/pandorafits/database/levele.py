@@ -7,6 +7,7 @@ import sqlite3
 import stat
 
 # Third-party
+import astropy.units as u
 from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
@@ -18,18 +19,28 @@ from .mixins import DataBaseMixins, ProcessingQueueMixins
 
 
 def get_engineering_fits(time_range):
+    """Level E file: engineering and payload telemetry within ``time_range``.
+
+    ``jd`` in both tables is a TAI JD (the packet times), marked by
+    ``TIMESYS = 'TAI'``; science files are in UTC, 37 s behind TAI.
+    ``time_range`` is passed to the databases: ``Time`` objects in any scale,
+    or TAI JDs.
+    """
     pri = fits.PrimaryHDU()
     pri.header["PFTIME"] = (
         Time.now().isot,
         "Pandora DPC Processing Time",
     )
     hdulist = [pri]
-    with EngineeringDataBase() as self:
-        df = self.to_pandas(time_range=time_range)
-    hdulist.append(fits.BinTableHDU(Table.from_pandas(df), name="ENGINEERING"))
-    with PayloadDataBase() as self:
-        df = self.to_pandas(time_range=time_range)
-    hdulist.append(fits.BinTableHDU(Table.from_pandas(df), name="PAYLOAD"))
+    for database, name in [
+        (EngineeringDataBase, "ENGINEERING"),
+        (PayloadDataBase, "PAYLOAD"),
+    ]:
+        with database() as self:
+            df = self.to_pandas(time_range=time_range)
+        hdu = fits.BinTableHDU(Table.from_pandas(df), name=name)
+        hdu.header["TIMESYS"] = ("TAI", "time scale of jd")
+        hdulist.append(hdu)
     return fits.HDUList(hdulist)
 
 
@@ -144,8 +155,10 @@ class LevelEDataBase(ProcessingQueueMixins, DataBaseMixins):
             (fname,),
         )
         start, exptime = self.cur.fetchone()
+        # Level 0 start is UTC; the telemetry databases convert it to TAI.
+        start = Time(start, format="jd", scale="utc")
         hdulist = get_engineering_fits(
-            (start - 600 / 86400, start + exptime / 86400 + 600 / 86400)
+            (start - 600 * u.s, start + (exptime + 600) * u.s)
         )
 
         hdulist.writeto(path, overwrite=True, checksum=True)

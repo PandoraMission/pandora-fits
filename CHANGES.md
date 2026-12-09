@@ -19,7 +19,8 @@ Notable changes to `pandorafits`, newest version first. Every change that affect
 
 - Database crawls on Windows: Level 0 entries stored the full path as the file name and an empty folder, so re-crawls failed and duplicate downloads were not skipped. Rebuild Level 0 databases made on Windows.
 - Files in `engineering_data` or `staging` folders are skipped by the crawls, as intended; banned folder names are now a separate list, `BANFOLDERS`, matched only against folders below `DATA_DIR`.
-- Engineering and payload telemetry databases ingest every day (only one day was kept), store UTC times (packet times are TAI; they were stored 37 s late), match columns by name, update days that are re-ingested, and work on Windows. Rebuild these databases.
+- Engineering and payload telemetry databases ingest every day (only one day was kept), match columns by name, update days that are re-ingested, and work on Windows. Rebuild these databases.
+- Engineering and payload `jd` is documented as TAI (the packet time scale, 37 s ahead of UTC). Level E tables carry `TIMESYS = 'TAI'`, and Level E windows convert the UTC file start to TAI (they were 37 s early).
 - Level E no longer reprocesses recent files on every run (or files with bad checksums); a remade engineering file replaces its entry.
 - Chunked processing (`nchunks`, `chunk`) assigns each file to a chunk by a stable hash of its name, so chunks no longer skip or repeat files as other chunks finish.
 - `writeto` writes fresh checksums by default and sets `NEXTEND`; the Level 2 `ASTROMETRY` header no longer repeats `EXTNAME` or carries stale checksums.

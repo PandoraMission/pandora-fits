@@ -10,6 +10,7 @@ from astropy.time import Time
 from pandorafits.database import engineering
 from pandorafits.database.engineering import JSONS, EngineeringDataBase
 from pandorafits.database.engineering import PayloadDataBase
+from pandorafits.database.levele import get_engineering_fits
 
 
 def write_export(folder, name, packets):
@@ -71,9 +72,9 @@ def test_payload_database_ingests_every_day(tmp_path, monkeypatch):
         table = pd.read_sql_query("SELECT * FROM payload ORDER BY jd", db.conn)
 
     assert len(table) == 6
-    # Packet times are TAI; the database stores UTC (37 s earlier in 2026).
-    expected = Time("2026-09-05T00:00:00", scale="utc").jd
-    assert np.isclose(table["jd"].iloc[0], expected, atol=1e-8)
+    # Packet times are TAI and stored as TAI JDs.
+    expected = Time("2026-09-05T00:00:37", scale="tai").jd
+    assert np.isclose(table["jd"].iloc[0], expected, rtol=0, atol=1e-8)
     assert list(table["pldCceTemperatureColdTip2"]) == [
         125.0,
         126.0,
@@ -137,3 +138,47 @@ def test_engineering_database_joins_exports(tmp_path, monkeypatch):
     assert len(table) == 2
     for column in columns.values():
         assert list(table[column]) == [1, 2]
+
+
+def test_level_e_file_is_tai(tmp_path, monkeypatch):
+    # Packets at TAI 00:00:37-39 are UTC 00:00:00-02 (TAI - UTC = 37 s).
+    # Every column is filled, as in real exports.
+    def packets(database):
+        columns = [key for key in database._sql_key_dict if key != "jd"]
+        return [
+            (
+                f"2026-09-05T00:00:{37 + second:02d}.000",
+                {column: 125.0 + second for column in columns},
+            )
+            for second in range(3)
+        ]
+
+    folder = tmp_path / "engineering_data" / "2026-09-05"
+    write_export(folder, "PayloadTelemetry.json", packets(PayloadDataBase))
+    write_export(folder, JSONS[0], packets(EngineeringDataBase))
+    for name in JSONS[1:]:
+        write_export(folder, name, [("2026-09-05T00:00:37.000", {name: 1})])
+    monkeypatch.setattr(engineering, "DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        PayloadDataBase, "db_path", str(tmp_path / "payload.db")
+    )
+    monkeypatch.setattr(
+        EngineeringDataBase, "db_path", str(tmp_path / "engineering.db")
+    )
+    with EngineeringDataBase() as db:
+        db.crawl_and_add()
+    with PayloadDataBase() as db:
+        db.crawl_and_add()
+        # A UTC window selects by TAI: only the first two packets.
+        utc = Time(["2026-09-05T00:00:00", "2026-09-05T00:00:01.5"])
+        table = db.to_pandas(time_range=utc)
+    assert list(table["pldCceTemperatureColdTip2"]) == [125.0, 126.0]
+
+    hdulist = get_engineering_fits(
+        Time(["2026-09-05T00:00:00", "2026-09-05T00:00:05"])
+    )
+    for name in ["ENGINEERING", "PAYLOAD"]:
+        assert hdulist[name].header["TIMESYS"] == "TAI"
+    assert len(hdulist["PAYLOAD"].data) == 3
+    tai = Time("2026-09-05T00:00:37", scale="tai").jd
+    assert np.isclose(hdulist["PAYLOAD"].data["jd"][0], tai, rtol=0, atol=1e-8)

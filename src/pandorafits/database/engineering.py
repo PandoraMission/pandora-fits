@@ -27,12 +27,13 @@ JSONS = [
 
 
 def _read_telemetry_json(filename):
-    """One telemetry JSON export as a table indexed by JD (UTC).
+    """One telemetry JSON export as a table indexed by JD (TAI).
 
     Values stored as ``{"val": ...}`` are unpacked. Packet times
-    (``packetScTimeTai``) are in TAI and converted to UTC to match the other
-    databases; packets without a time are dropped, and repeated times keep
-    their first packet.
+    (``packetScTimeTai``) are kept in TAI, the time scale of the spacecraft
+    and of the telemetry exports; the science databases are in UTC (37 s
+    behind TAI since 2017). Packets without a time are dropped, and repeated
+    times keep their first packet.
     """
     df = pd.read_json(filename)
     df = df.map(
@@ -46,7 +47,7 @@ def _read_telemetry_json(filename):
         )
     )
     df = df[tai.notna().values].drop(columns="primaryKey")
-    df.index = Time(list(tai[tai.notna()]), format="isot", scale="tai").utc.jd
+    df.index = Time(list(tai[tai.notna()]), format="isot", scale="tai").jd
     df.index.name = "jd"
     return df[~df.index.duplicated(keep="first")]
 
@@ -92,8 +93,22 @@ def _day_files(json_name):
     return [days[day] for day in sorted(days)]
 
 
+def _tai_jd(time):
+    """A time as a TAI JD: floats are taken as TAI JDs already; astropy
+    ``Time`` objects and strings (UTC unless they say otherwise) are
+    converted."""
+    if isinstance(time, (float, np.floating)):
+        return float(time)
+    if not isinstance(time, Time):
+        time = Time(time)
+    return time.tai.jd
+
+
 class EngineeringDataBase(DataBaseMixins):
-    """Database for managing engineering data of Pandora"""
+    """Database for managing engineering data of Pandora.
+
+    ``jd`` is in TAI, as the packet times are.
+    """
 
     table_name = "engineering"
     db_path = os.path.join(LEVEL0_DIR, "engineering.db")
@@ -171,6 +186,16 @@ class EngineeringDataBase(DataBaseMixins):
         )
         self.conn.commit()
 
+    def to_pandas(self, time_range=None, **kwargs):
+        """Table rows, optionally within ``time_range``.
+
+        ``time_range`` floats are TAI JDs; ``Time`` objects and strings are
+        converted to TAI, so UTC times select the right packets.
+        """
+        if time_range is not None:
+            time_range = [_tai_jd(time) for time in time_range]
+        return super().to_pandas(time_range=time_range, **kwargs)
+
     def _rows(self, df):
         """Table rows in this database's column order, as Python values."""
         df = df.reindex(columns=list(self._sql_key_dict))
@@ -226,7 +251,10 @@ class EngineeringDataBase(DataBaseMixins):
 
 
 class PayloadDataBase(EngineeringDataBase):
-    """Database for managing payload engineering data of Pandora"""
+    """Database for managing payload engineering data of Pandora.
+
+    ``jd`` is in TAI, as the packet times are.
+    """
 
     table_name = "payload"
     db_path = os.path.join(LEVEL0_DIR, "payload.db")
