@@ -5,10 +5,12 @@
 import os
 import sqlite3
 import stat
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Third-party
 import numpy as np
+import pandas as pd
 from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
@@ -51,6 +53,7 @@ class LevelEDataBase(DataBaseMixins):
         "lvldir": "TEXT",
         "jd": "FLOAT",
         "create_time": "FLOAT",
+        "pfsoftver": "TEXT",
     }
 
     def __init__(self):
@@ -152,7 +155,15 @@ class LevelEDataBase(DataBaseMixins):
         row = self.cur.fetchone()
         output_filename = self.get_output_filename(filename)
         lvldir, lvlfilename = os.path.split(output_filename)
-        return (row[0], lvlfilename, row[2], lvldir, row[8], Time.now().jd)
+        return (
+            row[0],
+            lvlfilename,
+            row[2],
+            lvldir,
+            row[8],
+            Time.now().jd,
+            __version__,
+        )
 
     def get_output_filename(self, filename):
         fname = os.path.basename(filename)
@@ -205,4 +216,75 @@ class LevelEDataBase(DataBaseMixins):
                 )
                 self.add_entry(entry)
             except:
-                logger.exception(f"Error while creating engineering file. Skipping.")
+                logger.exception(
+                    f"Error while creating engineering file. Skipping."
+                )
+
+    def to_archive_manifest(self):
+        logger.info(f"Creating Level {self.level} archive manifest.")
+        manifest_path = os.path.join(
+            globals()[f"LEVEL{self.level}_DIR"],
+            f"level{self.level}_manifest.csv",
+        )
+        columns = [
+            "Obs. Date Start UT",
+            "Obs. Date Start",
+            "Obs. Date End UT",
+            "Obs. Date End",
+            "Level of file",
+            "Processing version",
+            "Full file path",
+            "Filename",
+            "Processing Date",
+            "Delivery Date",
+        ]
+        df = self.to_pandas()
+        df["lvlfilepath"] = df.lvldir + "/" + df.lvlfilename
+        k = np.asarray(
+            [os.path.isfile(path) for path in df.lvlfilepath.values]
+        )
+        if not k.any():
+            logger.info(
+                f"No files found for level {self.level} archive manifest. Storing at {manifest_path}"
+            )
+            return pd.DataFrame(columns=columns)
+        adf = (
+            df[k][
+                [
+                    "jd",
+                    "lvlfilepath",
+                ]
+            ]
+            .copy()
+            .reset_index(drop=True)
+        )
+        adf.loc[:, "Obs. Date End"] = adf.jd.values + 1
+        adf.loc[:, "Obs. Date Start UT"] = Time(
+            adf.jd.values, format="jd"
+        ).isot
+        adf.loc[:, "Obs. Date End UT"] = Time(
+            adf.jd.values + 1, format="jd"
+        ).isot
+        adf["Level of file"] = self.level.replace("E", "ENG")
+        adf["Processing Date"] = [
+            datetime.fromtimestamp(os.path.getmtime(path), tz=timezone.utc)
+            .replace(tzinfo=None)
+            .isoformat(timespec="milliseconds")
+            for path in adf["lvlfilepath"]
+        ]
+
+        adf["Delivery Date"] = Time.now().isot
+        adf["Filename"] = [Path(path).name for path in adf.lvlfilepath.values]
+        adf = adf.rename(
+            {
+                "jd": "Obs. Date Start",
+                "pfsoftver": "Processing version",
+                "lvlfilepath": "Full file path",
+            },
+            axis="columns",
+        )
+        adf = adf[columns]
+        adf["Comment"] = ""
+        logger.info(f"Archive manifest stored at {manifest_path}")
+        adf.to_csv(manifest_path, index=False)
+        return adf
