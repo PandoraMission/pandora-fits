@@ -4,7 +4,26 @@ import pytest
 from astropy.io import fits
 
 # First-party/Local
-from pandorafits.nirda import NIRDALevel1HDUList, get_nirda_acqd_ints
+import pandorafits as pf
+from pandorafits.nirda import (
+    NIRDALevel0HDUList,
+    NIRDALevel1HDUList,
+    get_nirda_acqd_ints,
+)
+
+
+def test_level1_keeps_raw_counts(tmp_path):
+    # Level 1 SCIENCE holds the Level 0 counts exactly: integers compress
+    # losslessly, while a float CompImageHDU is quantized.
+    level0 = NIRDALevel0HDUList()
+    rng = np.random.default_rng(1)
+    shape = level0["SCIENCE"].data.shape
+    counts = rng.integers(18000, 60000, size=shape).astype(np.uint16)
+    level0["SCIENCE"].data = counts
+    level0.to_level1().writeto(tmp_path / "level1.fits")
+    level1 = pf.open(tmp_path / "level1.fits")
+    assert level1["SCIENCE"].data.dtype == np.uint16
+    assert np.array_equal(level1["SCIENCE"].data.reshape(shape), counts)
 
 
 def test_nirda_aperture_masks_pixels_not_rows():

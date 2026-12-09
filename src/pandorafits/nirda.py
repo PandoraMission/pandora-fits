@@ -220,7 +220,10 @@ class NIRDALevel0HDUList(PandoraHDUList):
             data = data.reshape(shape)
 
         hdr1 = self[1].header
-        self._update_data((data * u.count), t, exptime, I, hdr1)
+        # Keep the raw counts as integers: a float CompImageHDU is quantized
+        # (lossy), an integer one is compressed losslessly.
+        counts = u.Quantity(data, u.count, dtype=data.dtype)
+        self._update_data(counts, t, exptime, I, hdr1)
 
         self[0].header["FIXED"] = True
         logger.info("Rearranged NIRDA file.")

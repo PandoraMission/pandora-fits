@@ -17,6 +17,7 @@ Notable changes to `pandorafits`, newest version first. Every change that affect
 
 ### Fixed
 
+- NIRDA Level 1 `SCIENCE` keeps the Level 0 counts as `uint16`, compressed losslessly (it was quantized float64, off by ~8 DN). Regenerate Level 1 files. Cast to float before subtracting reads.
 - Database crawls on Windows: Level 0 entries stored the full path as the file name and an empty folder, so re-crawls failed and duplicate downloads were not skipped. Rebuild Level 0 databases made on Windows.
 - Files in `engineering_data` or `staging` folders are skipped by the crawls, as intended; banned folder names are now a separate list, `BANFOLDERS`, matched only against folders below `DATA_DIR`.
 - Engineering and payload telemetry databases ingest every day (only one day was kept), match columns by name, update days that are re-ingested, and work on Windows. Rebuild these databases.
