@@ -541,7 +541,7 @@ def get_sizes():
 
     res["level1_data"] -= res["level1_database"]
     res["level2_data"] -= res["level2_database"]
-    res["level2_data"] -= res["level3_database"]
+    res["level3_data"] -= res["level3_database"]
     return (
         pd.DataFrame(res.items())
         .rename({0: "object", 1: "size_gb"}, axis="columns")

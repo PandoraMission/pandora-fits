@@ -7,9 +7,11 @@ import os
 import pandas as pd
 from astropy.time import Time
 
-from .. import LEVEL0_DIR, LEVEL2_DIR, LEVEL3_DIR, __version__, logger
+from .. import LEVEL3_DIR, __version__, logger
 from ..utils import get_dpc_hashkey
 from . import DPC_KEYS
+from .level0 import Level0DataBase
+from .level2 import Level2DataBase
 from .mixins import ArchiveDataBaseMixins, DataBaseMixins, file_chunk
 
 
@@ -31,9 +33,13 @@ class Level3DataBase(ArchiveDataBaseMixins, DataBaseMixins):
 
     def __init__(self):
         super().__init__()
-        for name, folder in [("level0", LEVEL0_DIR), ("level2", LEVEL2_DIR)]:
-            path = os.path.join(folder, f"{name}.db")
-            self.cur.execute(f"ATTACH DATABASE '{path}' AS {name}")
+        for name, database in [
+            ("level0", Level0DataBase),
+            ("level2", Level2DataBase),
+        ]:
+            self.cur.execute(
+                f"ATTACH DATABASE ? AS {name}", (database.db_path,)
+            )
 
     def __repr__(self):
         return f"Pandora Level{self.level}DataBase"

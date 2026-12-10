@@ -8,6 +8,7 @@ import pytest
 # First-party/Local
 from pandorafits.utils import (
     CircularMeanAggregate,
+    attitude_glitches,
     circular_mean_deg,
     circular_median_deg,
     grow_mask,
@@ -77,3 +78,22 @@ def test_grow_mask():
     edge = np.zeros((3, 3), bool)
     edge[0, 0] = True
     assert grow_mask(edge, diagonal=True).sum() == 4
+
+
+def test_attitude_glitches():
+    rng = np.random.default_rng(4)
+    n = 200
+    # RA across 0/360, a slow Dec drift and arcminute roll noise.
+    ra = (359.99 + rng.normal(0, 1, n) / 3600 + np.linspace(0, 0.02, n)) % 360
+    dec = 60 + np.linspace(0, 0.01, n) + rng.normal(0, 1, n) / 3600
+    roll = 33 + rng.normal(0, 0.02, n)
+    roll[50] = -147
+    dec[120] += 0.1
+    ra[150] = (ra[150] + 0.1) % 360
+    expected = np.zeros(n, bool)
+    expected[[50, 120, 150]] = True
+    assert np.array_equal(attitude_glitches(ra, dec, roll), expected)
+    # A slew moves the running median with it.
+    slew = np.r_[np.full(100, 10.0), np.full(100, 10.5)]
+    flat = np.full(n, 60.0)
+    assert not attitude_glitches(slew, flat, np.full(n, 33.0)).any()

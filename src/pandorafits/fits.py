@@ -23,6 +23,7 @@ from .inspect import inspect_file
 from .processing import ProcessingMixins
 from .utils import (
     BITPIX_DICT,
+    attitude_glitches,
     circular_mean_deg,
     compressed_float_image,
     convert_time,
@@ -618,13 +619,22 @@ class PandoraHDUList(fits.HDUList, ProcessingMixins):
 
     def get_position_data(self):
         et, ra, dec, rot = self.astrometry
+        valid = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(rot)
+        valid &= (ra != 0) & (dec != 0) & (rot != 0)
+        # Single-sample attitude glitches are left out of the averages.
+        glitch = np.zeros(len(et), bool)
+        order = np.argsort(np.asarray(getattr(et, "jd", et))[valid])
+        glitch_valid = np.zeros(valid.sum(), bool)
+        glitch_valid[order] = attitude_glitches(
+            ra[valid][order], dec[valid][order], rot[valid][order]
+        )
+        glitch[valid] = glitch_valid
         df = []
         count, missing = [], []
         # Attitude samples are averaged over each exposure.
         for window_start, window_end in zip(*self.exposure_windows):
             j = (et >= window_start) & (et < window_end)
-            k = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(rot)
-            k &= (ra != 0) & (dec != 0) & (rot != 0)
+            k = valid & ~glitch
             count.append(len(k[j]))
             missing.append((~k[j]).sum())
             k &= j

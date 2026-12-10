@@ -229,6 +229,12 @@ class TimeOnTargetInspector(Inspector):
         k = np.isfinite(self.hdulist["VECTORS"].data["avg_ra"]) & np.isfinite(
             self.hdulist["VECTORS"].data["avg_dec"]
         )
+        # Each frame stands for one cadence (e.g. 6.16 s for a 4.74 s NIRDA
+        # exposure), so usable time counts cadences.
+        jd = self.hdulist["VECTORS"].data["jd"]
+        cadence = np.median(self.hdulist["VECTORS"].data["exptime"])
+        if len(jd) > 1:
+            cadence = np.median(np.diff(jd)) * 86400
 
         return [
             fits.Card(
@@ -282,14 +288,11 @@ class TimeOnTargetInspector(Inspector):
                 "VITLMISS",
                 self.hdulist["VECTORS"].data["vitl_missing_frames"].sum()
                 / (self.hdulist["VECTORS"].data["vitl_frames_count"]).sum(),
-                "N times VITL return missing data",
+                "Fraction of VITL samples missing",
             ),
             fits.Card(
                 "TARGTIME",
-                np.median(self.hdulist["VECTORS"].data["exptime"])
-                / 60
-                * useable.sum()
-                > 10,
+                cadence / 60 * useable.sum() > 10,
                 "Usable Target Time is over 10 minutes",
             ),
         ]
@@ -362,7 +365,13 @@ class SNRInspector(Inspector):
             precision = 0
         else:
             precision = (
-                np.nanmedian(np.hypot(df.err_ra[k], df.err_dec[k])) * 3600
+                np.nanmedian(
+                    np.hypot(
+                        df.err_ra[k] * np.cos(np.radians(df.avg_dec[k])),
+                        df.err_dec[k],
+                    )
+                )
+                * 3600
             )
         # Without usable cadences or target pixels the flux scores are 0.
         if not (k.any() and aperture.any()):

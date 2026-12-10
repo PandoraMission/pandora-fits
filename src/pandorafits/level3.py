@@ -69,8 +69,13 @@ POINTING = 4
 ROI_EDGE = 8
 # SETTLING: frames within this time [min] of the file's first frame.
 SETTLING_MINUTES = 2.0
-# BACKGROUND above these [ct/s/pixel].
-MAX_BACKGROUND = {"NIRDA": 180.0, "VISDA": 30.0}
+# BACKGROUND: more than this [ct/s/pixel] above the observation's quiet
+# level (its BACKGROUND_PERCENTILE percentile). The quiet level changes with
+# the detector temperature and the sky (VISDA 22 to 32 ct/s/pixel on HD
+# 209458), so a fixed limit cuts whole quiet observations. On HD 209458b the
+# point-to-point scatter grows above about 40 for both detectors.
+MAX_BACKGROUND = {"NIRDA": 40.0, "VISDA": 40.0}
+BACKGROUND_PERCENTILE = 10
 # POINTING: NIRDA trace column more than this [pix] from its median, or
 # spectrum shifted more than this along the rows; VISDA centroid more than
 # this from its median.
@@ -123,6 +128,14 @@ def quality_column(quality):
     return fits.Column(name="QUALITY", format="J", array=quality)
 
 
+def high_background(background, limit):
+    """Frames whose background is more than `limit` above the quiet
+    level, and that level (the BACKGROUND_PERCENTILE percentile)."""
+    background = np.asarray(background, float)
+    quiet = float(np.nanpercentile(background, BACKGROUND_PERCENTILE))
+    return ~(background - quiet < limit), quiet
+
+
 def nirda_quality(hdulist, spectra, background):
     """Frame QUALITY of a NIRDA file (SETTLING, HIGH_BACKGROUND, POINTING)
     and the header cards that define it."""
@@ -130,7 +143,8 @@ def nirda_quality(hdulist, spectra, background):
     quality = np.zeros(len(background), np.int32)
     minutes = (middle - middle.min()).to(u.min).value
     quality[minutes < SETTLING_MINUTES] |= SETTLING
-    quality[~(background < MAX_BACKGROUND["NIRDA"])] |= HIGH_BACKGROUND
+    high, quiet = high_background(background, MAX_BACKGROUND["NIRDA"])
+    quality[high] |= HIGH_BACKGROUND
     column = spectra["centroid_column"]
     steady = (np.abs(column - np.nanmedian(column)) < MAX_OFFSET["NIRDA"]) & (
         np.abs(spectra["row_shift"]) < MAX_OFFSET["NIRDA"]
@@ -138,10 +152,11 @@ def nirda_quality(hdulist, spectra, background):
     quality[~steady] |= POINTING
     cards = [
         ("QBIT1", "SETTLING", "within SETTLMIN of the first frame"),
-        ("QBIT2", "BACKGROUND", "BACKGROUND above MAXBKG"),
+        ("QBIT2", "BACKGROUND", "BACKGROUND above BKGQUIET + MAXBKG"),
         ("QBIT4", "POINTING", "COLUMN off its median or ROWSHIFT > MAXOFF"),
         ("SETTLMIN", SETTLING_MINUTES, "[min] settling time"),
-        ("MAXBKG", MAX_BACKGROUND["NIRDA"], "[ct/s/pix] largest background"),
+        ("BKGQUIET", quiet, "[ct/s/pix] 10th percentile of BACKGROUND"),
+        ("MAXBKG", MAX_BACKGROUND["NIRDA"], "[ct/s/pix] largest excess"),
         ("MAXOFF", MAX_OFFSET["NIRDA"], "[pix] largest trace offset"),
     ]
     return quality, cards
@@ -151,7 +166,8 @@ def visda_quality(photometry, background):
     """Frame QUALITY of a VISDA file (HIGH_BACKGROUND, POINTING, ROI_EDGE)
     and the header cards that define it."""
     quality = np.zeros(len(background), np.int32)
-    quality[~(background < MAX_BACKGROUND["VISDA"])] |= HIGH_BACKGROUND
+    high, quiet = high_background(background, MAX_BACKGROUND["VISDA"])
+    quality[high] |= HIGH_BACKGROUND
     offset = np.hypot(
         photometry["centroid_row"] - photometry["row"],
         photometry["centroid_column"] - photometry["column"],
@@ -163,10 +179,11 @@ def visda_quality(photometry, background):
     quality[~steady] |= POINTING
     quality[~(photometry["edge"] < MAX_EDGE)] |= ROI_EDGE
     cards = [
-        ("QBIT2", "BACKGROUND", "BACKGROUND above MAXBKG"),
+        ("QBIT2", "BACKGROUND", "BACKGROUND above BKGQUIET + MAXBKG"),
         ("QBIT4", "POINTING", "offset > MAXOFF or CAPTURED low"),
         ("QBIT8", "ROI_EDGE", "EDGE above MAXEDGE"),
-        ("MAXBKG", MAX_BACKGROUND["VISDA"], "[ct/s/pix] largest background"),
+        ("BKGQUIET", quiet, "[ct/s/pix] 10th percentile of BACKGROUND"),
+        ("MAXBKG", MAX_BACKGROUND["VISDA"], "[ct/s/pix] largest excess"),
         ("MAXOFF", MAX_OFFSET["VISDA"], "[pix] largest centroid offset"),
         ("MINCAPT", MIN_CAPTURED, "smallest CAPTURED / settled median"),
         ("MAXEDGE", MAX_EDGE, "largest EDGE"),

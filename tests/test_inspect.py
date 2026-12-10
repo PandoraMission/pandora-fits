@@ -91,7 +91,8 @@ def test_snr_inspector_with_target_aperture():
     }
     assert np.isclose(cards["LC_MED"], 40)
     assert np.isclose(cards["MAX_PIX"], 10)
-    assert np.isclose(cards["PRECSN"], 1)
+    # 1 arcsecond of RA at Dec 20 deg is cos(20 deg) arcsecond on the sky.
+    assert np.isclose(cards["PRECSN"], np.cos(np.radians(20)))
 
 
 def test_snr_inspector_with_empty_target_aperture():
@@ -102,4 +103,4 @@ def test_snr_inspector_with_empty_target_aperture():
     assert cards["LC_MED"] == 0
     assert cards["MAX_PIX"] == 0
     # Pointing precision does not depend on the aperture.
-    assert np.isclose(cards["PRECSN"], 1)
+    assert np.isclose(cards["PRECSN"], np.cos(np.radians(20)))

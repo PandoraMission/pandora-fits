@@ -1,20 +1,16 @@
-# flake8: noqa W291
 """Tools for keeping a database of pandora files"""
 
 # Standard library
 import os
-import sqlite3
-import stat
 from pathlib import Path
 
 # Third-party
-from astropy.io import fits
-from astropy.table import Table
 from astropy.time import Time
 
-from .. import CRSOFTVER, LEVEL0_DIR, LEVEL1_DIR, __version__, logger
+from .. import LEVEL1_DIR, __version__, logger
 from ..utils import get_dpc_hashkey
 from . import DPC_KEYS, is_banned
+from .level0 import Level0DataBase
 from .mixins import (
     ArchiveDataBaseMixins,
     DataBaseMixins,
@@ -37,7 +33,7 @@ class Level1DataBase(
     def __init__(self):
         super().__init__()
         self.cur.execute(
-            f"ATTACH DATABASE '{os.path.join(LEVEL0_DIR, 'level0.db')}' AS level0"
+            "ATTACH DATABASE ? AS level0", (Level0DataBase.db_path,)
         )
 
     def __repr__(self):

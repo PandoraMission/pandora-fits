@@ -1,30 +1,26 @@
-# flake8: noqa W291
 """Database tools for holding astrometry as measured on board."""
 
 # Standard library
 import os
 import warnings
-from datetime import timedelta
 from pathlib import Path
 
 # Third-party
 import numpy as np
 import pandas as pd
-from astropy.coordinates import SkyCoord
 
 # import fitsio
 from astropy.io import fits
-from astropy.time import Time
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
-from .. import DATA_DIR, LEVEL0_DIR, __version__
-from ..utils import convert_time, get_dpc_hashkey, unique_by_name
+from .. import DATA_DIR, LEVEL0_DIR
+from ..utils import convert_time, unique_by_name
 from .mixins import DataBaseMixins
 
 
 def get_entry(filename, checksums=False):
-    with warnings.catch_warnings(record=True) as w:
+    with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")  # capture all warnings
 
         with fits.open(filename) as hdulist:
@@ -248,7 +244,7 @@ class AstrometryDataBase(DataBaseMixins):
     #     )
     #     with TargetDataBase() as db:
     #         for idx in df.index:
-    #             query = f"SELECT visit_start, visit_end, targ_id, targ_ra, targ_dec, boresight_roll FROM {db.table_name} WHERE visit_start <= {df.iloc[idx]['start']} AND visit_end >= {df.iloc[idx]['start']} AND targ_id = '{df.iloc[idx]['targ_id']}'"
+    #             query = f"SELECT visit_start, visit_end, targ_id, targ_ra, targ_dec, boresight_roll FROM {db.table_name} WHERE visit_start <= {df.iloc[idx]['start']} AND visit_end >= {df.iloc[idx]['start']} AND targ_id = '{df.iloc[idx]['targ_id']}'"  # noqa: E501
     #             targets = pd.read_sql_query(
     #                 query,
     #                 db.conn,
@@ -309,5 +305,5 @@ class AstrometryDataBase(DataBaseMixins):
 
     @property
     def target_list(self):
-        sql = """SELECT DISTINCT targ_id, targ_ra, targ_dec, dpc_hash_key FROM astrometry;"""
+        sql = """SELECT DISTINCT targ_id, targ_ra, targ_dec FROM astrometry;"""
         return pd.read_sql_query(sql, self.conn)

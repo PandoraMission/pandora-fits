@@ -3,6 +3,7 @@ import hashlib
 import math
 import random
 import string
+import warnings
 from datetime import timedelta
 from pathlib import Path
 from typing import List, Union
@@ -125,6 +126,53 @@ def circular_median_deg(angle):
         return np.nan
     center = circular_mean_deg(angle)
     return float((center + np.median(wrap_deg(angle - center))) % 360)
+
+
+def attitude_glitches(ra, dec, roll, window=5, max_offset=60.0, max_roll=1.0):
+    """Single attitude samples that jump away from their neighbors.
+
+    Each sample is compared with the running median of ``window`` samples
+    centered on it. Slews and drifts move the median with them, so only
+    short glitches (e.g. a roll of -147 deg in a file at 33 deg) are
+    flagged. Roll is noisier than RA and Dec, hence its own limit.
+
+    Parameters
+    ----------
+    ra, dec, roll : np.ndarray
+        Attitude samples [deg] in time order.
+    window : int
+        Number of samples in the running median (odd).
+    max_offset : float
+        Largest accepted on-sky offset [arcsecond] in RA (times cos Dec)
+        and in Dec.
+    max_roll : float
+        Largest accepted roll offset [deg].
+
+    Returns
+    -------
+    np.ndarray of bool
+        True for the glitches.
+    """
+    glitch = np.zeros(len(ra), bool)
+    if len(ra) < window:
+        return glitch
+    half = window // 2
+
+    def offsets(angle):
+        angle = np.asarray(angle, float)
+        offset = wrap_deg(angle - circular_median_deg(angle))
+        padded = np.pad(offset, half, mode="edge")
+        windows = np.lib.stride_tricks.sliding_window_view(padded, window)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            return np.abs(offset - np.nanmedian(windows, axis=1))
+
+    cos_dec = np.cos(np.radians(np.nanmedian(dec)))
+    with np.errstate(invalid="ignore"):
+        glitch |= offsets(ra) * cos_dec * 3600 > max_offset
+        glitch |= offsets(dec) * 3600 > max_offset
+        glitch |= offsets(roll) > max_roll
+    return glitch
 
 
 class CircularMeanAggregate:
@@ -267,6 +315,8 @@ def generate_random_bintable_values(
     Supported TFORM-style format codes:
       - 'D', 'nD'  : float64 scalar or fixed-length vector per row
       - 'K', 'nK'  : int64 scalar or fixed-length vector per row
+      - 'E', 'J', 'I' : float32, int32 and int16, likewise
+      - 'L', 'nL'  : bool, likewise
       - 'wA'       : fixed-length ASCII string width w (e.g. '19A')
 
     Returns:
@@ -309,6 +359,24 @@ def generate_random_bintable_values(
         lo = np.iinfo(np.int64).min // 1000
         hi = np.iinfo(np.int64).max // 1000
         arr = np.random.randint(lo, hi, size=(nrows, repeat), dtype=np.int64)
+        return arr[:, 0] if repeat == 1 else arr
+
+    if code == "E":
+        arr = np.random.uniform(-1e10, 1e10, size=(nrows, repeat)).astype(
+            np.float32
+        )
+        return arr[:, 0] if repeat == 1 else arr
+
+    if code in ("J", "I"):
+        dtype = np.int32 if code == "J" else np.int16
+        info = np.iinfo(dtype)
+        arr = np.random.randint(
+            info.min, info.max, size=(nrows, repeat), dtype=dtype
+        )
+        return arr[:, 0] if repeat == 1 else arr
+
+    if code == "L":
+        arr = np.random.random(size=(nrows, repeat)) > 0.5
         return arr[:, 0] if repeat == 1 else arr
 
     raise ValueError(f"Unsupported BinTableHDU format code: {format_code!r}")

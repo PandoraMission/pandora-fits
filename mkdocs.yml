@@ -4,6 +4,7 @@ docs_dir: docs
 
 nav:
   - Home: README.md
+  - Reduction: reduction.md
   - API: 
      - Utilities: 
         - Calculating Expected Target Roll: apidocs/roll.md

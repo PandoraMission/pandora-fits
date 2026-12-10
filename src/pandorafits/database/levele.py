@@ -1,10 +1,7 @@
-# flake8: noqa W291
 """Tools for keeping a database of pandora files"""
 
 # Standard library
 import os
-import sqlite3
-import stat
 
 # Third-party
 import astropy.units as u
@@ -12,9 +9,10 @@ from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
 
-from .. import LEVEL0_DIR, LEVELE_DIR, __version__, logger
+from .. import LEVELE_DIR, __version__, logger
 from ..utils import get_dpc_hashkey
 from .engineering import EngineeringDataBase, PayloadDataBase
+from .level0 import Level0DataBase
 from .mixins import DataBaseMixins, ProcessingQueueMixins
 
 
@@ -67,7 +65,7 @@ class LevelEDataBase(ProcessingQueueMixins, DataBaseMixins):
     def __init__(self):
         super().__init__()
         self.cur.execute(
-            f"ATTACH DATABASE '{os.path.join(LEVEL0_DIR, 'level0.db')}' AS level0"
+            "ATTACH DATABASE ? AS level0", (Level0DataBase.db_path,)
         )
         # A remade engineering file replaces its earlier entry.
         self.update_str = self.update_str.replace(
@@ -113,7 +111,7 @@ class LevelEDataBase(ProcessingQueueMixins, DataBaseMixins):
     def get_entry(self, filename):
         fname = os.path.basename(filename)
         self.cur.execute(
-            f"SELECT * FROM level0.pointings WHERE lvlfilename=?",
+            "SELECT * FROM level0.pointings WHERE lvlfilename=?",
             (fname,),
         )
         row = self.cur.fetchone()
@@ -124,7 +122,7 @@ class LevelEDataBase(ProcessingQueueMixins, DataBaseMixins):
     def get_output_filename(self, filename):
         fname = os.path.basename(filename)
         self.cur.execute(
-            f"SELECT filename, start, targ_id, targ_ra, targ_dec FROM level0.pointings WHERE lvlfilename=?",
+            "SELECT filename, start, targ_id, targ_ra, targ_dec FROM level0.pointings WHERE lvlfilename=?",
             (fname,),
         )
         row = self.cur.fetchone()
@@ -151,7 +149,7 @@ class LevelEDataBase(ProcessingQueueMixins, DataBaseMixins):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fname = os.path.basename(filename)
         self.cur.execute(
-            f"SELECT jd, exptime FROM level0.pointings WHERE lvlfilename=?",
+            "SELECT jd, exptime FROM level0.pointings WHERE lvlfilename=?",
             (fname,),
         )
         # The file's own start (`start` is the observation's).
@@ -176,5 +174,5 @@ class LevelEDataBase(ProcessingQueueMixins, DataBaseMixins):
                 self.add_entry(entry)
             except Exception:
                 logger.exception(
-                    f"Error while creating engineering file. Skipping."
+                    "Error while creating engineering file. Skipping."
                 )

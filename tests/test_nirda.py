@@ -10,6 +10,7 @@ from pandorafits.nirda import (
     NIRDALevel1HDUList,
     get_nirda_acqd_ints,
     get_nirda_acquired_duration,
+    quality_mask,
 )
 
 
@@ -170,6 +171,51 @@ def test_difference_sample_corrects_nonlinearity():
     linear = flight_level0(data).difference_sample()
     assert linear[0].header["NLBETA"] == beta
     assert np.allclose(linear["SCIENCE"].data, rate, atol=0.2)
+
+
+def test_difference_sample_averages_all_reads():
+    # The same two integrations saved with every read (GRPSAVGD = 0): reads
+    # 2-5 and 22-25 frames after the reset.
+    rate = np.array([[10.0, 300.0], [1000.0, 2000.0]])
+    read_times = np.r_[2:6, 22:26] * FRAME_SECONDS
+    reads = 10000 + rate * read_times[:, None, None]
+    data = np.round(np.concatenate([reads, reads])).astype(np.uint16)
+    level0 = flight_level0(data)
+    level0[0].header["GRPSAVGD"] = 0
+    averaged = level0.difference_sample(linearize=False)
+    reference = flight_level0(ramp_groups(rate)).difference_sample(
+        linearize=False
+    )
+    # One rate per integration, as for the onboard average.
+    assert averaged["SCIENCE"].data.shape == (2, 2, 2)
+    assert np.allclose(averaged["SCIENCE"].data, rate, atol=0.2)
+    assert np.allclose(averaged["TIME"].data, reference["TIME"].data)
+    assert np.allclose(averaged["EXPTIME"].data, reference["EXPTIME"].data)
+
+    level0 = flight_level0(data)
+    level0[0].header["GRPSAVGD"] = 0
+    every = level0.difference_sample(linearize=False, average_reads=False)
+    # Three one-frame differences per group; rounding the counts costs up
+    # to 1 / 0.237 ct/s.
+    assert every["SCIENCE"].data.shape == (12, 2, 2)
+    assert np.allclose(every["SCIENCE"].data, rate, atol=4.3)
+
+
+def test_quality_mask_grows_bad_pixels_once():
+    # A BAD pixel (1) with its NEIGHBOR bits (2) set by pandoraref: the mask
+    # is the pixel and its 4 neighbors, not a second ring.
+    quality = np.zeros((9, 9), np.uint16)
+    quality[4, 4] = 1
+    for row, column in ((3, 4), (5, 4), (4, 3), (4, 5)):
+        quality[row, column] = 2
+    expected = quality != 0
+    assert np.array_equal(quality_mask(quality), expected)
+    # Without NEIGHBOR bits (older maps) the BAD pixel is still grown.
+    quality[quality == 2] = 0
+    assert np.array_equal(quality_mask(quality), expected)
+    # Other bits (here 4) are grown as well.
+    quality[4, 4] = 4
+    assert np.array_equal(quality_mask(quality), expected)
 
 
 def test_divide_flat_uses_the_window_flat():

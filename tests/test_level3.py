@@ -11,7 +11,8 @@ from astropy.time import Time
 import pandorafits as pf
 from pandorafits import __version__
 from pandorafits.database import DPC_KEYS
-from pandorafits.database import level3 as level3_module
+from pandorafits.database.level0 import Level0DataBase
+from pandorafits.database.level2 import Level2DataBase
 from pandorafits.database.level3 import Level3DataBase
 from pandorafits.level3 import (
     HIGH_BACKGROUND,
@@ -531,7 +532,7 @@ def test_frame_quality():
     # VISDA: frame 3 has a high background.
     visda = level2("VISDA", 0, 20, 10.0)
     for name in ("SCIENCE", "BACKGROUND"):
-        visda[name].data[3] += 15.0
+        visda[name].data[3] += 50.0
     level3 = Level3HDUList.from_level2(nirda, visda)
 
     frames = level3["NIRDA_FRAMES"]
@@ -540,7 +541,7 @@ def test_frame_quality():
     expected[28] |= POINTING
     assert list(frames.data["QUALITY"]) == list(expected)
     assert frames.header["QBIT4"] == "POINTING"
-    assert frames.header["MAXBKG"] == 180.0
+    assert frames.header["MAXBKG"] == 40.0
     assert abs(frames.data["COLUMN"][28] - frames.data["COLUMN"][27] - 1) < 0.1
 
     frames = level3["VISDA_FRAMES"]
@@ -727,8 +728,8 @@ def write_table(path, rows):
 
 @pytest.fixture
 def level3_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(level3_module, "LEVEL0_DIR", str(tmp_path))
-    monkeypatch.setattr(level3_module, "LEVEL2_DIR", str(tmp_path))
+    monkeypatch.setattr(Level0DataBase, "db_path", str(tmp_path / "level0.db"))
+    monkeypatch.setattr(Level2DataBase, "db_path", str(tmp_path / "level2.db"))
     monkeypatch.setattr(Level3DataBase, "level_dir", str(tmp_path / "l3"))
     monkeypatch.setattr(Level3DataBase, "db_path", str(tmp_path / "level3.db"))
     return tmp_path

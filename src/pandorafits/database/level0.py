@@ -1,12 +1,8 @@
-# flake8: noqa W291
 """Database tools for MOC files database"""
 
 # Standard library
 import os
-import sqlite3
-import stat
 import warnings
-from datetime import timedelta
 from pathlib import Path
 
 try:
@@ -16,15 +12,10 @@ except ImportError:  # pragma: no cover - exercised only when fitsio is absent
     fitsio = None
 # Third-party
 import numpy as np
-import pandas as pd
-from astropy.coordinates import SkyCoord
-from astropy.io import fits
-from astropy.time import Time
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
 from .. import DATA_DIR, LEVEL0_DIR, __version__, logger
-from ..roll import get_roll
 from ..utils import (
     CircularMeanAggregate,
     convert_time,
@@ -36,7 +27,6 @@ from ..utils import (
 from . import DPC_KEYS
 from .astrometry import AstrometryDataBase
 from .mixins import DataBaseMixins
-from .targets import TargetDataBase
 
 
 def get_entry(filename, checksums=False):
@@ -46,7 +36,7 @@ def get_entry(filename, checksums=False):
         )
 
     filesize = os.path.getsize(filename) / (1024 * 1024)
-    with warnings.catch_warnings(record=True) as w:
+    with warnings.catch_warnings(record=True):
         warnings.simplefilter("always")  # capture all warnings
 
         with fitsio.FITS(filename) as hdulist:
@@ -403,7 +393,7 @@ class Level0DataBase(DataBaseMixins):
             Largest time [d] to the file whose pointing is borrowed.
         """
         self.cur.execute(
-            f"ATTACH DATABASE '{LEVEL0_DIR}/astrometry.db' AS astrometry"
+            "ATTACH DATABASE ? AS astrometry", (AstrometryDataBase.db_path,)
         )
         # RA and roll wrap at 360 deg, so they are averaged on the circle.
         self.conn.create_aggregate("CIRCULAR_AVG", 1, CircularMeanAggregate)
@@ -621,12 +611,12 @@ class Level0DataBase(DataBaseMixins):
 
     # def _update_roll_from_SOC(self):
     #     df = pd.read_sql_query(
-    #         f"SELECT start, targ_id, targ_ra, targ_dec, targ_rll FROM {self.table_name} WHERE start = jd and (targ_rll is NULL OR targ_rll != targ_rll)",
+    #         f"SELECT start, targ_id, targ_ra, targ_dec, targ_rll FROM {self.table_name} WHERE start = jd and (targ_rll is NULL OR targ_rll != targ_rll)",  # noqa: E501
     #         self.conn,
     #     )
     #     with TargetDataBase() as db:
     #         for idx in df.index:
-    #             query = f"SELECT visit_start, visit_end, targ_id, targ_ra, targ_dec, boresight_roll FROM {db.table_name} WHERE visit_start <= {df.iloc[idx]['start']} AND visit_end >= {df.iloc[idx]['start']} AND targ_id = '{df.iloc[idx]['targ_id']}'"
+    #             query = f"SELECT visit_start, visit_end, targ_id, targ_ra, targ_dec, boresight_roll FROM {db.table_name} WHERE visit_start <= {df.iloc[idx]['start']} AND visit_end >= {df.iloc[idx]['start']} AND targ_id = '{df.iloc[idx]['targ_id']}'"  # noqa: E501
     #             targets = pd.read_sql_query(
     #                 query,
     #                 db.conn,

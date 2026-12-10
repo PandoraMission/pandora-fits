@@ -263,8 +263,33 @@ PROFILE_SMOOTH_ROWS = 10
 MAX_FILLED_FRACTION = 0.6
 # Telegraph pixels: scatter over expected noise.
 NOISY_PIXEL_THRESHOLD = 5.0
+# QUALITY bit of the 4 neighbors of a BAD pixel (pandoraref bad-pixel map).
+NEIGHBOR_BIT = 2
 # Wavelengths [um] of the rows used to fit the trace.
 TRACE_BAND = (0.9, 1.6)
+
+
+def quality_mask(quality):
+    """Pixels to fill: QUALITY-flagged pixels and the 4 neighbors of each.
+
+    Pixels flagged only with ``NEIGHBOR_BIT`` are already the neighbors of
+    a flagged pixel, so they are not grown again. A second ring makes
+    columns of 5 masked rows around each bad pixel, too long to
+    interpolate (`fill_masked`); their profile fill misses the jitter and
+    added red noise to those rows (HD 209458b, rows 1003-1007).
+
+    Parameters
+    ----------
+    quality : np.ndarray of int
+        (rows, columns).
+
+    Returns
+    -------
+    np.ndarray of bool
+        (rows, columns).
+    """
+    quality = np.asarray(quality).astype(np.int64)
+    return (quality != 0) | grow_mask((quality & ~NEIGHBOR_BIT) != 0)
 
 
 def noisy_pixels(image, threshold=NOISY_PIXEL_THRESHOLD):
@@ -800,13 +825,19 @@ class NIRDALevel0HDUList(PandoraHDUList):
         logger.info("Fowlered sampled NIRDA file.")
         return self
 
-    def difference_sample(self, linearize=True):
+    def difference_sample(self, linearize=True, average_reads=True):
         """Rates from each pair of consecutive resultants.
 
         Parameters
         ----------
         linearize : bool
             Correct the classical nonlinearity (`_linearize`).
+        average_reads : bool
+            In files with every read saved (``GRPSAVGD = 0``) and more than
+            one group, average the reads of each group before differencing,
+            as done onboard for ``GRPSAVGD = 1``. The rates then have the
+            cadence and noise of an averaged file. Otherwise every pair of
+            consecutive reads gives a rate.
         """
         if self.collapsed:
             return self
@@ -814,25 +845,33 @@ class NIRDALevel0HDUList(PandoraHDUList):
             self = self.fix()
         logger.info("Difference sampling data.")
         hdr = self[0].header
-        shape = self["SCIENCE"].data.shape
+        science = self["SCIENCE"].data.astype(float)
         # Each difference is stamped at the midpoint of its two resultants.
         resultant_time = self["TIME"].data
-        if (hdr["READS"] > 1) & (hdr["GRPSAVGD"] == 0):
+        ramp = self["EXPTIME"].data
+        integration = self["INTEGRATION"].data
+        all_reads = (hdr["READS"] > 1) & (hdr["GRPSAVGD"] == 0)
+        if all_reads & average_reads & (hdr["GRPS"] > 1):
+            science = science.mean(axis=2, keepdims=True)
+            resultant_time = resultant_time.mean(axis=2, keepdims=True)
+            ramp = ramp.mean(axis=2, keepdims=True)
+            integration = integration[:, :, :1]
+            all_reads = False
+        shape = science.shape
+        if all_reads:
             a = np.ones((shape[0], shape[1], shape[2] - 1), bool)
-            d = np.diff(self["SCIENCE"].data.astype(float), axis=2)[a]
+            d = np.diff(science, axis=2)[a]
             t = ((resultant_time[:, :, :-1] + resultant_time[:, :, 1:]) / 2)[a]
-            exptime = np.diff(self["EXPTIME"].data, axis=2)[a]
-            ramp = self["EXPTIME"].data
+            exptime = np.diff(ramp, axis=2)[a]
             ramp_sum = (ramp[:, :, :-1] + ramp[:, :, 1:])[a]
-            i = self["INTEGRATION"].data[:, :, 1:][a]
+            i = integration[:, :, 1:][a]
         elif hdr["GRPS"] > 1:
             a = np.ones((shape[0], shape[1] - 1, shape[2]), bool)
-            d = np.diff(self["SCIENCE"].data.astype(float), axis=1)[a]
+            d = np.diff(science, axis=1)[a]
             t = ((resultant_time[:, :-1, :] + resultant_time[:, 1:, :]) / 2)[a]
-            exptime = np.diff(self["EXPTIME"].data, axis=1)[a]
-            ramp = self["EXPTIME"].data
+            exptime = np.diff(ramp, axis=1)[a]
             ramp_sum = (ramp[:, :-1, :] + ramp[:, 1:, :])[a]
-            i = self["INTEGRATION"].data[:, 1:, :][a]
+            i = integration[:, 1:, :][a]
         else:
             raise ValueError(
                 "Can not difference sample when integrations contain a single resultant read frame."
@@ -1189,10 +1228,9 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
         trace is a quadratic fit to the flux-weighted centroids of the
         median image (`trace_center`) over the rows between 0.9 and 1.6 um
         with at least a fifth of their median flux, near the column found
-        by `trace_column`. Masked pixels (QUALITY-flagged pixels and their
-        four neighbors, and telegraph pixels, `noisy_pixels`) are filled
-        from the rows above and below, or from the spatial profile
-        (`fill_masked`). Rows where filled pixels carry more than
+        by `trace_column`. Masked pixels (`quality_mask`, and telegraph
+        pixels, `noisy_pixels`) are filled from the rows above and below,
+        or from the spatial profile (`fill_masked`). Rows where filled pixels carry more than
         ``MAX_FILLED_FRACTION`` of the box flux are NaN.
 
         The trace position and width in each frame are measured on the
@@ -1234,7 +1272,7 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
         n_rows, n_columns = image.shape[1:]
         masked = np.zeros((n_rows, n_columns), bool)
         if "QUALITY" in self:
-            masked = grow_mask(self["QUALITY"].data != 0)
+            masked = quality_mask(self["QUALITY"].data)
         if len(image) >= 3:
             masked |= noisy_pixels(image)
         median = np.median(image, axis=0)

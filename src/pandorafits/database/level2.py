@@ -1,10 +1,9 @@
 # Standard library
 import os
 
-# flake8: noqa W291
 """Tools for keeping a database of pandora files"""
 
-from .. import LEVEL1_DIR, LEVEL2_DIR, __version__
+from .. import LEVEL2_DIR
 from .level1 import Level1DataBase
 
 
@@ -19,7 +18,7 @@ class Level2DataBase(Level1DataBase):
     def __init__(self):
         super().__init__()
         self.cur.execute(
-            f"ATTACH DATABASE '{os.path.join(LEVEL1_DIR, 'level1.db')}' AS level1"
+            "ATTACH DATABASE ? AS level1", (Level1DataBase.db_path,)
         )
 
     def _get_filemap(self):

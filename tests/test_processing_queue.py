@@ -5,7 +5,7 @@ import sqlite3
 import pytest
 
 # First-party/Local
-from pandorafits.database import level1, levele
+from pandorafits.database.level0 import Level0DataBase
 from pandorafits.database.level1 import Level1DataBase
 from pandorafits.database.levele import LevelEDataBase
 from pandorafits.database.mixins import file_chunk
@@ -34,7 +34,7 @@ def make_level0(folder, nfiles=20, bad=()):
 
 @pytest.fixture
 def level1_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(level1, "LEVEL0_DIR", str(tmp_path))
+    monkeypatch.setattr(Level0DataBase, "db_path", str(tmp_path / "level0.db"))
     monkeypatch.setattr(Level1DataBase, "db_path", str(tmp_path / "level1.db"))
     return tmp_path
 
@@ -68,7 +68,7 @@ def test_chunk_keeps_its_files_as_others_finish(level1_database):
 
 @pytest.fixture
 def levele_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(levele, "LEVEL0_DIR", str(tmp_path))
+    monkeypatch.setattr(Level0DataBase, "db_path", str(tmp_path / "level0.db"))
     monkeypatch.setattr(LevelEDataBase, "db_path", str(tmp_path / "levele.db"))
     return tmp_path
 
