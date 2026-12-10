@@ -1,11 +1,20 @@
 # Third-party
 import numpy as np
+import pandas as pd
 import pytest
+from astropy.time import Time
+from astropy.wcs import WCS
 
 # First-party/Local
 import pandorafits as pf
 from pandorafits import TESTDIR
-from pandorafits.visda import cutout, detect_star, sky_background
+from pandorafits.visda import (
+    CATALOG_MATCH_RADIUS,
+    cutout,
+    detect_star,
+    gaia_field_catalog,
+    sky_background,
+)
 
 # A real VisSci file cut to 2 frames: 9 ROIs of 50 x 50 pixels, the target
 # in ROI 0 and a catalog star in each of the others.
@@ -45,6 +54,59 @@ def test_field_hdus_without_catalog_match():
     level1["STAR_TABLE"].data["CatalogStar"] = 0
     table = level1.field_hdus(0)[3].data
     assert np.isnan(table["CATRA"]).all() and np.isnan(table["CATDIST"]).all()
+
+
+def test_gaia_field_catalog_places_stars_with_the_wcs():
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    wcs.wcs.crval = [150.0, 10.0]
+    wcs.wcs.crpix = [1025.0, 1025.0]
+    wcs.wcs.cdelt = [-0.8 / 3600, 0.8 / 3600]
+    # One star in each of two ROIs, one between them, one without a G
+    # magnitude.
+    ra, dec = wcs.pixel_to_world_values(
+        [110, 600, 400, 112], [220, 820, 500, 222]
+    )
+    gaia = pd.DataFrame(
+        dict(
+            ra=ra,
+            dec=dec,
+            pmra=[0.0, np.nan, 0.0, 0.0],
+            pmdec=0.0,
+            parallax=np.nan,
+            radial_velocity=np.nan,
+            phot_g_mean_mag=[11.0, 12.5, 10.0, np.nan],
+        )
+    )
+    corners = [(200, 100), (800, 590)]
+    catalog = gaia_field_catalog(gaia, wcs, Time("2016-01-01"), corners, 50)
+    assert catalog.shape == (2, 5)
+    assert np.allclose(catalog[:, :2], [[220, 110], [820, 600]], atol=1e-3)
+    assert np.allclose(catalog[:, 4], [11.0, 12.5])
+
+
+def test_field_hdus_from_gaia_without_star_table(tiny_level1):
+    """The March 2026 VisSci files have no STAR_TABLE: the field stars are
+    matched to Gaia DR3 through the WCS, and agree with the onboard
+    catalog."""
+    onboard = tiny_level1.field_hdus(0)[3]
+    level1 = pf.open(TINY_VISSCI).to_level1()
+    level1._append_wcs()
+    level1.pop("STAR_TABLE")
+    try:
+        gaia = level1.field_hdus(0)[3]
+    except Exception as error:  # the offline Gaia catalog is not installed
+        pytest.skip(f"offline Gaia catalog unavailable: {error}")
+    assert onboard.header["CATSRC"] == "STAR_TABLE"
+    assert gaia.header["CATSRC"] == "GAIA_DR3"
+    assert list(gaia.data["ROI"]) == list(onboard.data["ROI"])
+    separation = np.hypot(
+        (gaia.data["CATRA"] - onboard.data["CATRA"])
+        * np.cos(np.radians(onboard.data["CATDEC"])),
+        gaia.data["CATDEC"] - onboard.data["CATDEC"],
+    )
+    assert np.nanmax(separation) * 3600 < 2
+    assert (gaia.data["CATDIST"] < CATALOG_MATCH_RADIUS).all()
 
 
 def test_detect_star():

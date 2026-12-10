@@ -14,7 +14,8 @@ from .fits import PandoraHDUList
 from .io import register_hdulist
 
 # from .scene import get_NIRDA_scene
-from .utils import convert_time, grow_mask
+from .background import nirda_sky_correction
+from .utils import convert_time, get_nirda_frame_time, grow_mask
 
 __all__ = [
     "NIRDALevel0HDUList",
@@ -46,13 +47,13 @@ def get_nirda_frame_indexes_tot(hdr):
 def get_nirda_frame_times(hdr):
     indexes = get_nirda_frame_indexes_tot(hdr)
     return convert_time(hdr["CORSTIME"], hdr["FINETIME"]) + (
-        indexes * hdr["FRMTIME"] * u.millisecond
+        indexes * get_nirda_frame_time(hdr)
     )
 
 
 def get_nirda_read_mid_times(hdr):
     """Middle of each read: its frame start time plus half a frame."""
-    return get_nirda_frame_times(hdr) + hdr["FRMTIME"] * u.millisecond / 2
+    return get_nirda_frame_times(hdr) + get_nirda_frame_time(hdr) / 2
 
 
 def get_nirda_read_frame_indexes(hdr):
@@ -116,16 +117,19 @@ def get_nirda_acquired_duration(hdr0, nframes=None):
     if nreads == 0:
         return 0.0
     last_read = get_nirda_frame_indexes_tot(hdr0)[nreads - 1]
-    return float((last_read + 1) * hdr0["FRMTIME"] / 1000)
+    return float((last_read + 1) * get_nirda_frame_time(hdr0).to_value(u.s))
 
 
-# Detector rows of the science windows (which start at row 959) used to find
-# the target's red filter edge: the trace rows that set its column, the red
-# plateau, and the first row searched for the edge. The spectrum's red end is
-# at the low rows.
-TRACE_ROWS = (999, 1159)
-RED_PLATEAU_ROWS = (989, 1029)
-RED_EDGE_FIRST_ROW = 963
+# Rows used to find the target's red filter edge, relative to the target's
+# expected (WCS) row: the trace rows that set its column, the red plateau,
+# and the first row searched for the edge. The spectrum's red end is at the
+# low rows; its edge lies about 103 rows below the target row (pandoraref
+# REDEDGE). Relative rows follow the target in every window (80 x 400 at
+# rows 824, 907 or 1107; 80 x 250 at 962; 80 x 256 at 959, where the target
+# row is 1086.5 and these were detector rows 999-1159, 989-1029 and 963).
+TRACE_ROWS = (-88, 72)
+RED_PLATEAU_ROWS = (-98, -58)
+RED_EDGE_FIRST_ROW = -124
 
 
 def trace_column(image, prior, rows, min_fraction=0.4):
@@ -178,7 +182,9 @@ def red_edge_row(spectrum, plateau, first):
 
     Rows increase toward the blue. The spectrum is smoothed over 3 rows;
     the edge is the first row from ``first`` that reaches half the median of
-    the plateau, interpolated linearly with the row before it.
+    the plateau, interpolated linearly with the row before it. The search
+    runs to the plateau's end, so an edge a few rows into the plateau (a
+    WCS row several rows off) is still found.
 
     Parameters
     ----------
@@ -196,7 +202,7 @@ def red_edge_row(spectrum, plateau, first):
     """
     smooth = np.convolve(np.nan_to_num(spectrum), np.ones(3) / 3, "same")
     level = np.median(smooth[plateau[0] : plateau[1]])
-    rows = np.arange(first, plateau[0])
+    rows = np.arange(first, plateau[1])
     above = np.flatnonzero(smooth[rows] >= 0.5 * level)
     if level <= 0 or not len(above):
         return np.nan
@@ -263,10 +269,25 @@ PROFILE_SMOOTH_ROWS = 10
 MAX_FILLED_FRACTION = 0.6
 # Telegraph pixels: scatter over expected noise.
 NOISY_PIXEL_THRESHOLD = 5.0
+# Telegraph pixels and the noise model are measured on the differences of
+# consecutive steady frames (`steady_frames`): frames that pass the Level 3
+# SETTLING and POINTING tests (level3.SETTLING_MINUTES and
+# MAX_OFFSET["NIRDA"]).
+MASK_SETTLING_MINUTES = 2.0
+MASK_MAX_OFFSET = 0.5
+# Fewest frame differences the telegraph mask is measured on.
+MIN_MASK_FRAMES = 20
 # QUALITY bit of the 4 neighbors of a BAD pixel (pandoraref bad-pixel map).
 NEIGHBOR_BIT = 2
 # Wavelengths [um] of the rows used to fit the trace.
 TRACE_BAND = (0.9, 1.6)
+# Guard band [columns from the trace center]: light of a neighbor next to
+# the trace (contamination). Columns beyond it, away from the subarray
+# edges, measure the residual background.
+GUARD_BAND = (7, 12)
+EDGE_COLUMNS = 2
+# The noise model is fitted to pixels below this level [ct/s].
+NOISE_FIT_LEVEL = 3000.0
 
 
 def quality_mask(quality):
@@ -292,16 +313,84 @@ def quality_mask(quality):
     return (quality != 0) | grow_mask((quality & ~NEIGHBOR_BIT) != 0)
 
 
-def noisy_pixels(image, threshold=NOISY_PIXEL_THRESHOLD):
+def frame_differences(image, frames=None):
+    """Differences of consecutive frames, keeping those whose two frames are
+    both in ``frames`` (all when None).
+
+    Differences across left-out frames would hold the scene's changes
+    between distant times; on HD 189733b 2026-08-28 04:01, they made 13,937
+    pixels look noisy.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        (frames, rows, columns).
+    frames : np.ndarray of bool, optional
+        (frames).
+
+    Returns
+    -------
+    np.ndarray
+        (differences, rows, columns).
+    """
+    difference = np.diff(image, axis=0)
+    if frames is None:
+        return difference
+    frames = np.asarray(frames, bool)
+    return difference[frames[1:] & frames[:-1]]
+
+
+def noise_model(image, frames=None):
+    """Per-pixel noise of a file: variance a + b level per frame.
+
+    The robust frame-to-frame scatter of each pixel (median absolute
+    deviation of its differences) is fitted against its median level, over
+    the pixels below `NOISE_FIT_LEVEL`. The constant holds the read noise
+    and the Poisson noise of the subtracted sky; the slope, the Poisson
+    noise of the source. Both are kept at 0 or above: a negative constant,
+    possible without sky, would give the faint profile wings variances
+    near 0 and huge optimal weights.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        (frames, rows, columns) background-subtracted rates [ct/s], at
+        least 3 frames.
+    frames : np.ndarray of bool, optional
+        Frames used (`frame_differences`), such as `steady_frames`; at
+        least 2 consecutive pairs. All when None.
+
+    Returns
+    -------
+    tuple of float
+        a [(ct/s)^2] and b [ct/s].
+    """
+    difference = frame_differences(image, frames)
+    robust = (
+        1.4826
+        * np.median(np.abs(difference - np.median(difference, axis=0)), axis=0)
+        / np.sqrt(2)
+    )
+    used = slice(None) if frames is None else np.asarray(frames, bool)
+    level = np.clip(np.median(image[used], axis=0), 0, None)
+    fit = level < NOISE_FIT_LEVEL
+    design = np.column_stack([np.ones(fit.sum()), level[fit]])
+    coefficients, *_ = np.linalg.lstsq(design, robust[fit] ** 2, rcond=None)
+    return max(float(coefficients[0]), 0.0), max(float(coefficients[1]), 0.0)
+
+
+def noisy_pixels(
+    image, threshold=NOISY_PIXEL_THRESHOLD, noise=None, frames=None
+):
     """Pixels whose frame-to-frame scatter is far above the noise expected at
     their level (telegraph pixels).
 
-    The expected noise is sqrt(a + b level), fitted to the robust scatter of
-    the pixels below 3,000 ct/s. Telegraph pixels jump between levels for
-    many frames, so the temporal outlier clip misses them; their standard
-    deviation is many times the expected noise, while their median absolute
-    deviation is not. Pixels at the trace edges, whose flux follows the
-    pointing jitter, reach about twice the expected noise.
+    The expected noise is sqrt(a + b level) (`noise_model`). Telegraph
+    pixels jump between levels for many frames, so the temporal outlier
+    clip misses them; their standard deviation is many times the expected
+    noise, while their median absolute deviation is not. Pixels at the
+    trace edges, whose flux follows the pointing jitter, reach about twice
+    the expected noise.
 
     Parameters
     ----------
@@ -309,26 +398,24 @@ def noisy_pixels(image, threshold=NOISY_PIXEL_THRESHOLD):
         (frames, rows, columns), at least 3 frames.
     threshold : float
         Smallest flagged ratio of scatter to expected noise.
+    noise : tuple of float, optional
+        `noise_model` of ``image``, if already computed.
+    frames : np.ndarray of bool, optional
+        Frames used (`frame_differences`), such as `steady_frames`. All
+        when None.
 
     Returns
     -------
     np.ndarray of bool
         (rows, columns).
     """
-    difference = np.diff(image, axis=0)
+    if noise is None:
+        noise = noise_model(image, frames)
+    difference = frame_differences(image, frames)
     scatter = np.std(difference, axis=0) / np.sqrt(2)
-    robust = (
-        1.4826
-        * np.median(np.abs(difference - np.median(difference, axis=0)), axis=0)
-        / np.sqrt(2)
-    )
-    level = np.clip(np.median(image, axis=0), 0, None)
-    fit = level < 3000
-    design = np.column_stack([np.ones(fit.sum()), level[fit]])
-    coefficients, *_ = np.linalg.lstsq(design, robust[fit] ** 2, rcond=None)
-    expected = np.sqrt(
-        np.clip(coefficients[0] + coefficients[1] * level, 1e-6, None)
-    )
+    used = slice(None) if frames is None else np.asarray(frames, bool)
+    level = np.clip(np.median(image[used], axis=0), 0, None)
+    expected = np.sqrt(np.clip(noise[0] + noise[1] * level, 1e-6, None))
     return scatter > threshold * expected
 
 
@@ -433,7 +520,12 @@ def spatial_profile(
     Each row's flux within ``half_width`` columns of the center (masked
     pixels left out) is normalized to unit sum, then replaced by its running
     median over 2 ``smooth_rows`` + 1 rows, so masked pixels take the
-    profile of the neighboring rows.
+    profile of the neighboring rows. A row with masked pixels sums only its
+    unmasked part, so its normalized values come out too high; they are
+    scaled by the fraction of this first profile in its unmasked pixels and
+    the running median is taken again. Without that, masked rows near the
+    peak raised the profile of their neighbors and biased the optimal flux
+    by up to 2%.
 
     Parameters
     ----------
@@ -451,22 +543,30 @@ def spatial_profile(
     """
     columns = np.arange(image.shape[1])
     region = np.abs(columns[None, :] - center[:, None]) <= half_width
-    flux = np.where(region & ~masked, np.clip(image, 0, None), np.nan)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", RuntimeWarning)
+    unmasked = region & ~masked
+    flux = np.where(unmasked, np.clip(image, 0, None), np.nan)
+
+    def smoothed(shape):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            padded = np.pad(
+                shape,
+                ((smooth_rows, smooth_rows), (0, 0)),
+                constant_values=np.nan,
+            )
+            windows = np.lib.stride_tricks.sliding_window_view(
+                padded, 2 * smooth_rows + 1, axis=0
+            )
+            profile = np.nanmedian(windows, axis=-1)
+        profile = np.where(region, np.nan_to_num(profile), 0.0)
+        total = profile.sum(axis=1, keepdims=True)
+        return np.where(total > 0, profile / np.where(total > 0, total, 1), 0)
+
+    with np.errstate(invalid="ignore", divide="ignore"):
         shape = flux / np.nansum(flux, axis=1, keepdims=True)
-        padded = np.pad(
-            shape,
-            ((smooth_rows, smooth_rows), (0, 0)),
-            constant_values=np.nan,
-        )
-        windows = np.lib.stride_tricks.sliding_window_view(
-            padded, 2 * smooth_rows + 1, axis=0
-        )
-        profile = np.nanmedian(windows, axis=-1)
-    profile = np.where(region, np.nan_to_num(profile), 0.0)
-    total = profile.sum(axis=1, keepdims=True)
-    return np.where(total > 0, profile / np.where(total > 0, total, 1), 0.0)
+    first = smoothed(shape)
+    covered = np.where(unmasked, first, 0.0).sum(axis=1, keepdims=True)
+    return smoothed(shape * np.where(covered > 0, covered, np.nan))
 
 
 def fill_masked(image, masked, profile, max_gap=3):
@@ -530,6 +630,176 @@ def fill_masked(image, masked, profile, max_gap=3):
             remaining[None], amplitude[:, :, None] * profile[None], filled
         )
     return filled
+
+
+def frame_profiles(
+    image, static, center, masked, noise, smooth_rows=PROFILE_SMOOTH_ROWS
+):
+    """Spatial profile of each frame, shrunk toward the file's profile.
+
+    Each frame's own profile (`spatial_profile`) follows the pointing
+    jitter, but on a faint star it is mostly noise. Each pixel's profile is
+    P_t = P + w (P_frame,t - P), with P the profile of the median image and
+    w = max(0, 1 - s / v): v is the variance over frames of P_frame,t - P
+    and s the part that pixel noise alone gives it, (a + b F P) / F^2 times
+    pi / 2 / (2 ``smooth_rows`` + 1) for the running median over rows (F the
+    row's flux, a and b from `noise_model`). A bright star keeps its frame
+    profiles (w near 1); where the sky dominates, the file's profile is used
+    (w near 0).
+
+    Parameters
+    ----------
+    image : np.ndarray
+        Background-subtracted frames (frames, rows, columns).
+    static : np.ndarray
+        Profile of the median image (rows, columns), from
+        `spatial_profile`.
+    center : np.ndarray
+        Trace column per row.
+    masked : np.ndarray of bool
+        (rows, columns).
+    noise : tuple of float
+        a [(ct/s)^2] and b [ct/s] of `noise_model`.
+    smooth_rows : int
+        Running median half length of `spatial_profile` [rows].
+
+    Returns
+    -------
+    profiles : np.ndarray
+        (frames, rows, columns), unit sum per row.
+    weight : np.ndarray
+        w per pixel (rows, columns); zero outside the profile.
+    """
+    use = static > 0
+    weight = np.zeros_like(static)
+    if len(image) < 3:
+        return np.repeat(static[None], len(image), axis=0), weight
+    frames = np.array(
+        [spatial_profile(frame, center, masked) for frame in image]
+    )
+    median = np.median(image, axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        level = np.where(use, static * median, 0).sum(axis=1) / np.where(
+            use, static**2, 0
+        ).sum(axis=1)
+    level = np.clip(np.nan_to_num(level), 1e-6, None)[:, None]
+    expected = (noise[0] + noise[1] * level * static) / level**2
+    expected *= np.pi / 2 / (2 * smooth_rows + 1)
+    spread = np.var(frames - static[None], axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        weight = np.clip(1 - expected / spread, 0, 1)
+    weight = np.where(use, np.nan_to_num(weight), 0.0)
+    profiles = np.clip(
+        static[None] + weight[None] * (frames - static[None]), 0, None
+    )
+    total = profiles.sum(axis=2, keepdims=True)
+    profiles = np.where(
+        total > 0, profiles / np.where(total > 0, total, 1), 0.0
+    )
+    return profiles, weight
+
+
+def optimal_weights(median, profile, masked, noise):
+    """Weights of the profile-weighted (optimal) extraction (Horne 1986,
+    PASP 98, 609).
+
+    The flux of a row is F = sum(P D / V) / sum(P^2 / V) over its unmasked
+    pixels, with D the background-subtracted image, P the spatial profile
+    and V the pixel variance a + b F0 P (`noise_model`). F0 is the row's
+    flux in the median image, so the weights are fixed for the file and the
+    extraction is linear in the data. Masked pixels get zero weight; the
+    normalization over the unmasked pixels keeps the flux unbiased. Where
+    the sky dominates, V is nearly constant and the weights follow the
+    profile; for a bright star they approach a sum over the profile window.
+
+    Parameters
+    ----------
+    median : np.ndarray
+        Background-subtracted median image (rows, columns).
+    profile : np.ndarray
+        Spatial profile (rows, columns) with unit sum per row.
+    masked : np.ndarray of bool
+        (rows, columns).
+    noise : tuple of float
+        a [(ct/s)^2] and b [ct/s] of `noise_model`.
+
+    Returns
+    -------
+    np.ndarray
+        (rows, columns): the flux of a frame is the sum of the weights
+        times its image over the columns. Zero in rows without unmasked
+        profile.
+    """
+    use = (profile > 0) & ~masked
+    with np.errstate(invalid="ignore", divide="ignore"):
+        first = np.where(use, profile * median, 0).sum(axis=1) / np.where(
+            use, profile**2, 0
+        ).sum(axis=1)
+    model = np.clip(np.nan_to_num(first), 0, None)[:, None] * profile
+    variance = np.clip(noise[0] + noise[1] * model, 1e-6, None)
+    weights = np.where(use, profile / variance, 0.0)
+    norm = (weights * profile).sum(axis=1, keepdims=True)
+    return np.where(norm > 0, weights / np.where(norm > 0, norm, 1), 0.0)
+
+
+def background_residual(median, center, masked, edge=EDGE_COLUMNS):
+    """Background left after subtraction, per row: the median of the
+    unmasked pixels beyond the guard band (`GUARD_BAND`) on both sides of
+    the trace, away from ``edge`` columns at each subarray edge.
+
+    Parameters
+    ----------
+    median : np.ndarray
+        Background-subtracted median image (rows, columns).
+    center : np.ndarray
+        Trace column per row.
+    masked : np.ndarray of bool
+        (rows, columns).
+    edge : int
+
+    Returns
+    -------
+    np.ndarray
+        [ct/s/pixel] per row; NaN without such pixels.
+    """
+    offset = np.arange(median.shape[1])[None, :] - center[:, None]
+    sky = (np.abs(offset) > GUARD_BAND[1] + 0.5) & ~masked
+    sky[:, :edge] = False
+    sky[:, median.shape[1] - edge :] = False
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        return np.nanmedian(np.where(sky, median, np.nan), axis=1)
+
+
+def guard_flux(image, center, masked):
+    """Flux per row in the guard band (`GUARD_BAND` columns from the trace
+    center on both sides, fractional edges), where the light of a neighbor
+    next to the trace shows. Masked pixels are left out and the sum is
+    scaled by the band's unmasked fraction.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        Median image (rows, columns), background-subtracted, with the
+        residual background (`background_residual`) removed.
+    center : np.ndarray
+        Trace column per row.
+    masked : np.ndarray of bool
+        (rows, columns).
+
+    Returns
+    -------
+    np.ndarray
+        [ct/s] per row; NaN where the band is fully masked.
+    """
+    n_columns = image.shape[1]
+    band = box_weights(center, 2 * GUARD_BAND[1] + 1, n_columns) - (
+        box_weights(center, 2 * GUARD_BAND[0] - 1, n_columns)
+    )
+    unmasked = np.where(masked, 0.0, band)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        scale = band.sum(axis=1) / unmasked.sum(axis=1)
+    return (np.nan_to_num(image) * unmasked).sum(axis=1) * scale
 
 
 def dispersion_shift(spectra):
@@ -674,7 +944,7 @@ class NIRDALevel0HDUList(PandoraHDUList):
         if linearize:
             beta = self.reference.get_nonlin_parameters()["beta"]
             beta = beta.to_value(1 / u.adu)
-            drop_time = hdr["DROPS1"] * hdr["FRMTIME"] / 1000
+            drop_time = hdr["DROPS1"] * get_nirda_frame_time(hdr).to_value(u.s)
             time_sum = np.asarray(ramp_time_sum) + 2 * drop_time
             discriminant = 1 - 4 * beta * time_sum[:, None, None] * rate
             rate = 2 * rate / (1 + np.sqrt(np.clip(discriminant, 0, None)))
@@ -687,6 +957,17 @@ class NIRDALevel0HDUList(PandoraHDUList):
         if self.fixed:
             return self
         hdr = self[0].header
+        # Nine all-reads files of March to June 2026 record a window corner
+        # of (0, 0), but their right columns are the detector's reference
+        # columns (2044-2047): the corner is missing, and the trace cannot
+        # be placed on the detector. Headers without the cards are kept.
+        corner = (hdr.get("ROISTRTX"), hdr.get("ROISTRTY"))
+        if corner == (0, 0) and hdr.get("ROISIZEX", 2048) < 2048:
+            raise ValueError(
+                "NIRDA window corner missing (ROISTRTX = ROISTRTY = 0 for a "
+                f"{hdr.get('ROISIZEX')} x {hdr.get('ROISIZEY')} window); the "
+                "file cannot be placed on the detector."
+            )
         acqd_ints = get_nirda_acqd_ints(hdr, self["SCIENCE"].data.shape[0])
         if acqd_ints == 0:
             raise ValueError("NIRDA file holds no complete integration.")
@@ -728,9 +1009,9 @@ class NIRDALevel0HDUList(PandoraHDUList):
             self["SCIENCE"].header["NAXIS1"],
         )
         t = get_nirda_read_mid_times(hdr).reshape(shape[:-2])
-        exptime = get_nirda_ramp_times(hdr).reshape(shape[:-2]) * (
-            hdr["FRMTIME"] * u.millisecond
-        ).to(u.second)
+        exptime = get_nirda_ramp_times(hdr).reshape(
+            shape[:-2]
+        ) * get_nirda_frame_time(hdr)
         I, _, _ = np.mgrid[: hdr["INTEGRTS"], : hdr["GRPS"], : hdr["READS"]]
 
         if hdr["GRPSAVGD"] == 1:
@@ -783,23 +1064,20 @@ class NIRDALevel0HDUList(PandoraHDUList):
         logger.info("Fowler sampling data.")
         hdr = self[0].header
         if hdr["GRPS"] > 1:
-            t = self["TIME"].data[:, :, 0]
+            # Each group's resultant: its average over the reads (one
+            # value per group when averaged onboard).
+            t = self["TIME"].data.mean(axis=2)
             i = self["INTEGRATION"].data[:, :, 0]
-            if hdr["GRPSAVGD"] == 1:
-                exptime = self["EXPTIME"].data[:, :, 0]
-                d = self["SCIENCE"].data[:, :, 0].astype(float)
-            elif hdr["GRPSAVGD"] == 0:
-                exptime = self["EXPTIME"].data.mean(axis=2)
-                d = self["SCIENCE"].data.astype(float).mean(axis=2)
-        elif hdr["READS"] > 1:
-            if hdr["GRPSAVGD"] == 1:
-                # Can not fowler sample
-                raise ValueError("No groups or reads to fowler sample.")
-            elif hdr["GRPSAVGD"] == 0:
-                i = self["INTEGRATION"].data[:, 0, :]
-                exptime = self["EXPTIME"].data[:, 0, :]
-                t = self["TIME"].data[:, 0, :]
-                d = self["SCIENCE"].data.astype(float)[:, 0, :]
+            exptime = self["EXPTIME"].data.mean(axis=2)
+            d = self["SCIENCE"].data.astype(float).mean(axis=2)
+        elif (hdr["READS"] > 1) & (hdr["GRPSAVGD"] == 0):
+            i = self["INTEGRATION"].data[:, 0, :]
+            exptime = self["EXPTIME"].data[:, 0, :]
+            t = self["TIME"].data[:, 0, :]
+            d = self["SCIENCE"].data.astype(float)[:, 0, :]
+        else:
+            # A single resultant per integration.
+            raise ValueError("No groups or reads to fowler sample.")
 
         hdr1 = self[1].header
         unit = u.Quantity(1, self["EXPTIME"].header["unit"])
@@ -921,9 +1199,9 @@ class NIRDALevel0HDUList(PandoraHDUList):
                 self["SCIENCE"].header["NAXIS2"],
                 self["SCIENCE"].header["NAXIS1"],
             )
-            return get_nirda_ramp_times(hdr).reshape(shape[:-2]) * (
-                hdr["FRMTIME"] * u.millisecond
-            ).to(u.second)
+            return get_nirda_ramp_times(hdr).reshape(
+                shape[:-2]
+            ) * get_nirda_frame_time(hdr)
         else:
             return u.Quantity(
                 self["EXPTIME"].data, self["EXPTIME"].header["UNIT"]
@@ -1080,21 +1358,61 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
         their row's median in the median image. The outermost columns read
         ~3x the sky and are not flagged in QUALITY. The clip is relative to
         each row because whole rows can be offset (the edge rows, 1/f
-        noise); every row keeps background pixels.
+        noise); every row keeps background pixels. The sky under the trace
+        is this plus `get_bkg_shape`.
         """
         d = self["SCIENCE"].data
+        _, bkgaper = self._background_pixels()
+        return np.nanmedian(np.where(bkgaper, d, np.nan), axis=2)
+
+    def _background_pixels(self):
+        """Sky pixels (outside apertures, unflagged, without the two edge
+        columns on each side) and the BACKGROUND pixels among them (less
+        than 5 sigma above their row's median in the median image)."""
         sky = self.bkg_aperture.copy()
         sky[:, :2] = False
         sky[:, -2:] = False
-        thumb = np.median(d, axis=0)
+        thumb = np.median(self["SCIENCE"].data, axis=0)
         row_residual = thumb - np.nanmedian(
             np.where(sky, thumb, np.nan), axis=1, keepdims=True
         )
         sigma = 1.4826 * np.nanmedian(
             np.abs(np.where(sky, row_residual, np.nan))
         )
-        bkgaper = sky & (row_residual < 5 * sigma)
-        return np.nanmedian(np.where(bkgaper, d, np.nan), axis=2)
+        return sky, sky & (row_residual < 5 * sigma)
+
+    def get_bkg_shape(self):
+        """Static sky correction (row, column) [ct/s/pix] and its header
+        cards: the polynomial sky of the median image near the expected
+        trace minus the BACKGROUND row median of the median image
+        (`background.nirda_sky_correction`). It removes the error of a flat
+        row median under a sky gradient, such as Saturn's halo around
+        Titan. It is zero when the fit is not clearly better than a flat
+        row (``MIN_GAIN``).
+
+        Returns
+        -------
+        correction : numpy.ndarray
+            (row, column) [ct/s/pix].
+        cards : list of tuple
+            BKGDEG, BKGGAIN, BKGCLIP and BKGNSKY.
+        """
+        sky, bkgaper = self._background_pixels()
+        thumb = np.median(self["SCIENCE"].data, axis=0)
+        correction, info = nirda_sky_correction(
+            thumb,
+            sky,
+            bkgaper,
+            self["APERTURE"].data != 0,
+            self._trace_prior(),
+        )
+        cards = [
+            ("BKGDEG", info["degree"], "sky fit degree (0: no correction)"),
+            ("BKGGAIN", round(info["gain"], 3), "flat-row error / best error"),
+            ("BKGCLIP", info["clipped"], "sky pixels clipped as sources"),
+            ("BKGNSKY", info["n_sky"], "sky pixels in the fit"),
+        ]
+        return correction.astype(np.float32), cards
 
     def _trace_prior(self):
         """Expected trace column in the subarray: the median target column
@@ -1105,6 +1423,43 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
             return posx - hdr["ROISTRTX"]
         return self["SCIENCE"].data.shape[2] / 2
 
+    def _target_row_prior(self):
+        """Expected target row on the detector: the median target row of
+        VECTORS, or the header ``POSY``; NaN without either."""
+        if "VECTORS" in self:
+            return float(np.nanmedian(self["VECTORS"].data["posy"]))
+        return float(self[0].header.get("POSY", np.nan))
+
+    def _check_target_in_window(self, margin=5):
+        """Raise ValueError when the window cannot hold the target's
+        spectrum.
+
+        The target's WCS column (`_trace_prior`) must lie within
+        ``margin`` columns of the window, and its trace rows
+        (``TRACE_ROWS`` about `_target_row_prior`) must overlap it. The
+        windows of 2026-04-06 to 04-10, at column 1855, lie about 80
+        columns from the target and hold another star's spectrum. Nothing
+        is checked without a finite WCS position.
+        """
+        hdr = self[0].header
+        n_rows, n_columns = self["SCIENCE"].data.shape[-2:]
+        column = self._trace_prior()
+        row = self._target_row_prior() - hdr["ROISTRTY"]
+        if not (np.isfinite(column) and np.isfinite(row)):
+            return
+        if (
+            column < -margin
+            or column >= n_columns + margin
+            or row + TRACE_ROWS[1] <= 0
+            or row + TRACE_ROWS[0] >= n_rows
+        ):
+            raise ValueError(
+                "Target outside the NIRDA window: its WCS position is "
+                f"column {column + hdr['ROISTRTX']:.1f}, row "
+                f"{row + hdr['ROISTRTY']:.1f}; the window is {n_columns} by "
+                f"{n_rows} at ({hdr['ROISTRTX']}, {hdr['ROISTRTY']})."
+            )
+
     def red_edge_posy(self):
         """Target row implied by the red filter edge of the median spectrum.
 
@@ -1112,21 +1467,32 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
         row, QUALITY-flagged pixels ignored) near the WCS-predicted column,
         and summed in an 8-column box. Its red half-maximum row, minus the
         pandoraref red-edge offset (``REDEDGE`` of the pixel-position file,
-        the anchor of its wavelength fit), gives the target row.
+        the anchor of its wavelength fit), gives the target row. The rows
+        searched (``TRACE_ROWS``, ``RED_PLATEAU_ROWS``,
+        ``RED_EDGE_FIRST_ROW``) are relative to the WCS-predicted row, so
+        any window that holds them works.
 
         Returns
         -------
         float
-            Detector row, or NaN without SCIENCE, a trace or an edge.
+            Detector row, or NaN without SCIENCE, a predicted row, a trace or
+            an edge, or when the window does not hold the rows searched.
         """
         if "SCIENCE" not in self:
             return np.nan
         hdr = self[0].header
         row0 = hdr["ROISTRTY"]
+        prior = self._target_row_prior()
+        if not np.isfinite(prior):
+            return np.nan
+        # Window row of the expected target row.
+        target = int(np.floor(prior + 0.5)) - row0
         n_rows, n_columns = self["SCIENCE"].data.shape[1:]
-        plateau = (RED_PLATEAU_ROWS[0] - row0, RED_PLATEAU_ROWS[1] - row0)
-        first = RED_EDGE_FIRST_ROW - row0
-        if first < 1 or TRACE_ROWS[1] - row0 > n_rows:
+        plateau = (target + RED_PLATEAU_ROWS[0], target + RED_PLATEAU_ROWS[1])
+        # The search may start at the window's second row (row 963 of the
+        # 80 x 250 window at 962), but the plateau and trace rows must fit.
+        first = max(target + RED_EDGE_FIRST_ROW, 1)
+        if plateau[0] <= first or target + TRACE_ROWS[1] > n_rows:
             return np.nan
         anchor = fits.getheader(self.reference.pixel_position_file).get(
             "REDEDGE"
@@ -1139,7 +1505,7 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
             median[self["QUALITY"].data != 0] = np.nan
         image = median - np.nanmedian(median, axis=1, keepdims=True)
         image = np.nan_to_num(image)
-        rows = slice(TRACE_ROWS[0] - row0, TRACE_ROWS[1] - row0)
+        rows = slice(target + TRACE_ROWS[0], target + TRACE_ROWS[1])
         column = trace_column(image, self._trace_prior(), rows)
         if not np.isfinite(column):
             return np.nan
@@ -1173,10 +1539,9 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
             return
         logger.info("Replacing temporal outliers")
         science = self["SCIENCE"].data.astype(float)
-        background = np.zeros(science.shape[:2])
+        background = np.zeros(science.shape)
         if "BACKGROUND" in self:
-            background = self["BACKGROUND"].data
-        background = np.broadcast_to(background[:, :, None], science.shape)
+            background = self.sky_model()
         residual = science - background
         running = running_median(residual, frames)
         deviation = residual - running
@@ -1209,75 +1574,33 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
     filename = FORMATSDIR + "nirda/level2_nirda.xlsx"
     level = 2
 
-    def extract_spectra(
-        self,
-        aperture="lobes",
-        box_width=BOX_WIDTH,
-        lobe_dt=None,
-        lobe_margin=LOBE_MARGIN,
-    ):
-        """Box spectrum of the target in every frame.
+    def _trace_geometry(self, unmasked, masked, box_width=BOX_WIDTH):
+        """Trace center per row and the rows between the TRACE_BAND
+        wavelengths.
 
-        SCIENCE minus BACKGROUND is summed over a box with fractional
-        edges, centered on the trace in each row. With ``aperture="lobes"``
-        the box width follows wavelength and keeps both PSF lobes
-        (`lobe_widths`: the lobe separation plus ``lobe_margin`` lobe widths
-        beyond each lobe center at mirror dT ``lobe_dt``, 12.2 columns at
-        0.95 um and 8.4 at 1.55 um at the default dT); with
-        ``aperture="box"`` it is ``box_width`` columns wide. The
-        trace is a quadratic fit to the flux-weighted centroids of the
-        median image (`trace_center`) over the rows between 0.9 and 1.6 um
-        with at least a fifth of their median flux, near the column found
-        by `trace_column`. Masked pixels (`quality_mask`, and telegraph
-        pixels, `noisy_pixels`) are filled from the rows above and below,
-        or from the spatial profile (`fill_masked`). Rows where filled pixels carry more than
-        ``MAX_FILLED_FRACTION`` of the box flux are NaN.
-
-        The trace position and width in each frame are measured on the
-        filled image, from the positive pixels of the box in the extracted
-        rows: the flux-weighted column (as the pipeline's ``dx``) and the
-        rms of the columns about the fitted trace, after removing the
-        frame's mean offset from it. The shift along the rows is that of
-        the spectrum between 0.9 and 1.6 um (`dispersion_shift`).
+        The trace is a quadratic fit to the flux-weighted centroids
+        (`trace_center`) of the band rows with at least a fifth of their
+        median flux and no masked pixel near the column found by
+        `trace_column`.
 
         Parameters
         ----------
-        aperture : {"lobes", "box"}
+        unmasked : np.ndarray
+            Sky-subtracted median image (rows, columns), zero at masked
+            pixels.
+        masked : np.ndarray of bool
+            (rows, columns).
         box_width : float
-            Width of the fixed box [columns], also used to locate the trace
-            and for every row when no row has a wavelength.
-        lobe_dt : float, optional
-            Mirror temperature difference of the lobe aperture [K]; default
-            the in-flight 99th percentile (2.7 K).
-        lobe_margin : float
+            Width of the box that measures the flux of each row [columns].
 
         Returns
         -------
-        dict
-            ``flux`` (frames, rows) [ct/s]; per row, ``row`` (detector
-            row), ``wavelength`` [um] (WAVELENGTH_SOLUTION), ``column``
-            (trace center, detector column), ``aperture_width`` [columns]
-            and ``filled`` (fraction of the box flux in filled pixels); per
-            frame, ``centroid_column`` (detector column), ``row_shift``
-            [rows] and ``width`` [columns]; and the settings ``aperture``,
-            ``lobe_dt`` [K] and ``lobe_margin``.
+        center : np.ndarray
+            Trace column per row, in the subarray.
+        in_band : np.ndarray of bool
+            Rows between the TRACE_BAND wavelengths.
         """
-        if aperture not in ("lobes", "box"):
-            raise ValueError(f"Unknown aperture `{aperture}`.")
-        hdr = self[0].header
-        image = (
-            self["SCIENCE"].data.astype(float)
-            - self["BACKGROUND"].data[:, :, None]
-        )
-        n_rows, n_columns = image.shape[1:]
-        masked = np.zeros((n_rows, n_columns), bool)
-        if "QUALITY" in self:
-            masked = quality_mask(self["QUALITY"].data)
-        if len(image) >= 3:
-            masked |= noisy_pixels(image)
-        median = np.median(image, axis=0)
-        unmasked = np.where(masked, 0, median)
-
+        n_rows, n_columns = unmasked.shape
         wavelength = self["WAVELENGTH_SOLUTION"].data["wavelength"]
         band = (wavelength > TRACE_BAND[0]) & (wavelength < TRACE_BAND[1])
         in_band = band.copy()
@@ -1295,9 +1618,220 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
             np.abs(np.arange(n_columns) - approximate) <= CENTROID_HALF_WIDTH
         )
         band &= ~masked[:, window].any(axis=1)
-        center = trace_center(unmasked, approximate, band)
+        return trace_center(unmasked, approximate, band), in_band
 
-        profile = spatial_profile(median, center, masked)
+    def steady_frames(self, image, masked, box_width=BOX_WIDTH):
+        """Frames that pass the Level 3 SETTLING and POINTING tests, on which
+        the telegraph-pixel mask (`noisy_pixels`) is measured.
+
+        A pointing excursion moves the trace pixels by many times their
+        noise, so over all frames they look like telegraph pixels. On
+        TOI-544b 2026-11-22 11:03, an excursion in the first 40 frames
+        flagged 8298 pixels and left 31 rows of the 0.9 to 1.6 um band
+        without flux; on the steady frames, 1 pixel is flagged.
+
+        The tests run before the telegraph mask exists, on ``image`` with
+        the ``masked`` pixels left out, in a ``box_width`` box about the
+        trace (`_trace_geometry`) over the band rows. A frame is steady
+        from ``MASK_SETTLING_MINUTES`` after the first frame, when the
+        flux-weighted column of the box's positive pixels is within
+        ``MASK_MAX_OFFSET`` of its median and the spectrum's shift along
+        the rows (`dispersion_shift`) is within ``MASK_MAX_OFFSET`` too.
+        The mask uses the differences of consecutive steady frames
+        (`frame_differences`). With fewer than ``MIN_MASK_FRAMES`` of them
+        (long excursions, short files), the frames of the
+        ``MIN_MASK_FRAMES`` consecutive pairs nearest the median pointing
+        are used, settling or not; files with fewer pairs use all frames.
+        The median pointing is set by the majority of the frames, so an
+        excursion in a minority of them cannot set the mask.
+
+        Parameters
+        ----------
+        image : np.ndarray
+            Sky-subtracted frames (frames, rows, columns).
+        masked : np.ndarray of bool
+            Pixels left out (rows, columns), such as `quality_mask`.
+        box_width : float
+            Width of the box [columns].
+
+        Returns
+        -------
+        np.ndarray of bool
+            Frames to use (frames).
+        """
+        n_frames, n_rows, n_columns = image.shape
+        unmasked = np.where(masked, 0, np.median(image, axis=0))
+        center, in_band = self._trace_geometry(unmasked, masked, box_width)
+        rows = in_band if in_band.any() else np.ones(n_rows, bool)
+        weights = box_weights(center, box_width, n_columns) * ~masked
+        weights[~rows] = 0
+        positive = np.clip(image, 0, None)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            column = np.einsum(
+                "frc,rc,c->f", positive, weights, np.arange(n_columns)
+            ) / np.einsum("frc,rc->f", positive, weights)
+        spectra = np.einsum("frc,rc->fr", image, weights)
+        shift = dispersion_shift(spectra[:, rows])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            offset = np.fmax(
+                np.abs(column - np.nanmedian(column)), np.abs(shift)
+            )
+        offset = np.where(np.isfinite(offset), offset, np.inf)
+        settled = np.ones(n_frames, bool)
+        if "TIME" in self:
+            time = np.asarray(self["TIME"].data, float)
+            settled = (time - time.min()) * 1440 >= MASK_SETTLING_MINUTES
+        steady = settled & (offset < MASK_MAX_OFFSET)
+        pairs = steady[1:] & steady[:-1]
+        if pairs.sum() >= min(MIN_MASK_FRAMES, n_frames - 1):
+            return steady
+        pair_offset = np.fmax(offset[1:], offset[:-1])
+        closest = np.argsort(pair_offset, kind="stable")[:MIN_MASK_FRAMES]
+        logger.info(
+            f"{pairs.sum()} pairs of steady NIRDA frames; the telegraph mask "
+            f"uses the {len(closest)} pairs with the smallest pointing "
+            "offsets."
+        )
+        steady = np.zeros(n_frames, bool)
+        steady[closest] = True
+        steady[closest + 1] = True
+        return steady
+
+    def extract_spectra(
+        self,
+        aperture="lobes",
+        box_width=BOX_WIDTH,
+        lobe_dt=None,
+        lobe_margin=LOBE_MARGIN,
+    ):
+        """Optimal and aperture spectra of the target in every frame.
+
+        The trace is a quadratic fit to the flux-weighted centroids of the
+        median SCIENCE minus BACKGROUND image (`trace_center`) over the rows
+        between 0.9 and 1.6 um with at least a fifth of their median flux,
+        near the column found by `trace_column`. Pixels flagged in QUALITY
+        (`quality_mask`) and telegraph pixels (`noisy_pixels`, measured with
+        `noise_model` on the `steady_frames`) are masked.
+        The residual background per row (`background_residual`) is removed
+        from the median image before its spatial profile is measured
+        (`spatial_profile`), so the profile holds only the star.
+
+        The optimal flux weights each pixel by the profile over the
+        variance of `noise_model` (`optimal_weights`, Horne 1986), with
+        masked pixels at zero weight. Each frame has its own profile,
+        shrunk toward the profile of the median image by the noise of the
+        frame profiles (`frame_profiles`): a bright star's profile follows
+        the pointing jitter, a faint star's stays that of the file. Rows
+        whose masked pixels hold more than ``MAX_FILLED_FRACTION`` of the
+        profile are NaN.
+
+        The aperture flux sums a box with fractional edges, centered on the
+        trace in each row. With ``aperture="lobes"`` the box width follows
+        wavelength and keeps both PSF lobes (`lobe_widths`: the lobe
+        separation plus ``lobe_margin`` lobe widths beyond each lobe center
+        at mirror dT ``lobe_dt``); with ``aperture="box"`` it is
+        ``box_width`` columns wide. Masked pixels are filled from the rows
+        above and below, or from the spatial profile (`fill_masked`). Rows
+        where filled pixels carry more than ``MAX_FILLED_FRACTION`` of the
+        box flux are NaN.
+
+        The trace position and width in each frame are measured on the
+        filled image, from the positive pixels of the box in the extracted
+        rows: the flux-weighted column (as the pipeline's ``dx``) and the
+        rms of the columns about the fitted trace, after removing the
+        frame's mean offset from it. The shift along the rows is that of
+        the aperture spectrum between 0.9 and 1.6 um (`dispersion_shift`).
+
+        The guard band (`guard_flux`, 7 to 12 columns from the trace) shows
+        the light of a neighbor next to the trace; its flux over the
+        aperture flux, summed over the rows between 0.9 and 1.6 um, is
+        ``contamination``. A clean star has its own PSF wings there.
+
+        Parameters
+        ----------
+        aperture : {"lobes", "box"}
+            Aperture of ``aperture_flux``.
+        box_width : float
+            Width of the fixed box [columns], also used to locate the trace
+            and for every row when no row has a wavelength.
+        lobe_dt : float, optional
+            Mirror temperature difference of the lobe aperture [K]; default
+            the in-flight 99th percentile (2.7 K).
+        lobe_margin : float
+
+        Returns
+        -------
+        dict
+            ``flux`` (optimal) and ``aperture_flux`` (frames, rows)
+            [ct/s]; per row, ``row`` (detector row), ``wavelength`` [um]
+            (WAVELENGTH_SOLUTION), ``column`` (trace center, detector
+            column), ``aperture_width`` [columns], ``filled`` (fraction of
+            the box flux in filled pixels), ``masked`` (fraction of the
+            profile in masked pixels), ``background_residual``
+            [ct/s/pixel] and ``guard`` (guard-band flux over the median
+            aperture flux); per frame, ``centroid_column`` (detector
+            column), ``row_shift`` [rows] and ``width`` [columns]; and
+            ``contamination``, ``noise`` (a and b of `noise_model`),
+            ``shrink_weight`` (median `frame_profiles` weight in the profile
+            core) and the settings ``aperture``, ``lobe_dt`` [K] and
+            ``lobe_margin``.
+        """
+        if aperture not in ("lobes", "box"):
+            raise ValueError(f"Unknown aperture `{aperture}`.")
+        hdr = self[0].header
+        image = self["SCIENCE"].data.astype(float) - self.sky_model()
+        n_rows, n_columns = image.shape[1:]
+        masked = np.zeros((n_rows, n_columns), bool)
+        if "QUALITY" in self:
+            masked = quality_mask(self["QUALITY"].data)
+        # With fewer than 3 frames the noise cannot be measured; equal
+        # variances weight the pixels by the profile.
+        noise = (1.0, 0.0)
+        if len(image) >= 3:
+            steady = self.steady_frames(image, masked, box_width)
+            noise = noise_model(image, steady)
+            masked |= noisy_pixels(image, noise=noise, frames=steady)
+        median = np.median(image, axis=0)
+        unmasked = np.where(masked, 0, median)
+
+        wavelength = self["WAVELENGTH_SOLUTION"].data["wavelength"]
+        center, in_band = self._trace_geometry(unmasked, masked, box_width)
+
+        residual = background_residual(median, center, masked)
+        star = median - np.nan_to_num(residual)[:, None]
+        profile = spatial_profile(star, center, masked)
+
+        # Optimal flux, with each frame's profile shrunk toward the file's.
+        profiles, shrink = frame_profiles(
+            image - np.nan_to_num(residual)[None, :, None],
+            profile,
+            center,
+            masked,
+            noise,
+        )
+        flux = np.zeros(image.shape[:2])
+        for index, frame in enumerate(image):
+            optimal = optimal_weights(median, profiles[index], masked, noise)
+            flux[index] = (np.where(optimal > 0, frame, 0) * optimal).sum(
+                axis=1
+            )
+        with np.errstate(invalid="ignore", divide="ignore"):
+            masked_fraction = (profile * masked).sum(axis=1) / profile.sum(
+                axis=1
+            )
+        # NaN fractions (rows without a profile) compare False.
+        flux[:, ~(masked_fraction <= MAX_FILLED_FRACTION)] = np.nan
+        core = profile > 0.05
+        with np.errstate(invalid="ignore", divide="ignore"):
+            row_shrink = (shrink * core).sum(axis=1) / core.sum(axis=1)
+        shrink_weight = (
+            float(np.nanmedian(row_shrink[in_band]))
+            if (np.isfinite(row_shrink[in_band]).any())
+            else 0.0
+        )
+
+        # Aperture flux.
         if lobe_dt is None:
             lobe_dt = lobe_reference()[1].to_value(u.K)
         if aperture == "lobes":
@@ -1309,11 +1843,22 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
         in_box = (weights * profile).sum(axis=1)
         with np.errstate(invalid="ignore", divide="ignore"):
             fraction = (weights * profile * masked).sum(axis=1) / in_box
-        # NaN fractions (rows without a profile) compare False.
         valid = fraction <= MAX_FILLED_FRACTION
-        flux = np.where(
+        aperture_flux = np.where(
             valid[None], (filled * weights[None]).sum(axis=2), np.nan
         )
+
+        # Neighbor light in the guard band, relative to the aperture flux.
+        guard = guard_flux(star, center, masked)
+        aperture_median = np.median(aperture_flux, axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            guard_fraction = guard / aperture_median
+        summed = in_band & valid & np.isfinite(guard)
+        contamination = np.nan
+        if summed.any() and aperture_median[summed].sum() > 0:
+            contamination = float(
+                guard[summed].sum() / aperture_median[summed].sum()
+            )
 
         trace = np.where(
             ((weights > 0) & valid[:, None])[None],
@@ -1331,15 +1876,22 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
         ).sum(axis=(1, 2)) / total
         return dict(
             flux=flux,
+            aperture_flux=aperture_flux,
             row=hdr["ROISTRTY"] + np.arange(n_rows),
             wavelength=np.asarray(wavelength, float),
             column=hdr["ROISTRTX"] + center,
             aperture_width=widths,
             filled=fraction,
+            masked=masked_fraction,
+            background_residual=residual,
+            guard=guard_fraction,
             centroid_column=hdr["ROISTRTX"]
             + (trace * columns).sum(axis=(1, 2)) / total,
-            row_shift=dispersion_shift(flux[:, in_band]),
+            row_shift=dispersion_shift(aperture_flux[:, in_band]),
             width=np.sqrt(variance),
+            contamination=contamination,
+            noise=noise,
+            shrink_weight=shrink_weight,
             aperture=aperture,
             lobe_dt=float(lobe_dt),
             lobe_margin=float(lobe_margin),

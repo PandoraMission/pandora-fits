@@ -8,6 +8,7 @@ Here "score" is used to mean any single value metric that describes something ab
 """
 
 # Standard library
+import warnings
 from abc import ABC, abstractmethod
 
 # Third-party
@@ -16,23 +17,94 @@ import numpy as np
 from astropy.io import fits
 from astropy.table import Table
 
+# First-party/Local
+from . import logger
+
 __all__ = [
     "BackgroundInspector",
     "PositionOnTargetInspector",
     "TimeOnTargetInspector",
     "DetectorTemperatureInspector",
     "SNRInspector",
+    "cadence_durations",
+    "typical_spacing",
     "time_within_fraction",
 ]
 
 
-def time_within_fraction(jd, distance, threshold, total_minutes):
+def typical_spacing(jd, integration=None):
+    """Typical time between cadences, by place within an integration.
+
+    A NIRDA integration with more than 2 groups gives several differences,
+    spaced unevenly: the differences within an integration follow each
+    other closely, and the reset comes before the next integration. The
+    typical spacing after a cadence is therefore the median over the
+    cadences at the same place within their integration (one place without
+    ``integration``).
+
+    Parameters
+    ----------
+    jd : np.ndarray
+        Cadence times [JD], at least 2.
+    integration : np.ndarray, optional
+        Integration of each cadence (the NIRDA ``INTEGRATION`` extension).
+
+    Returns
+    -------
+    place : np.ndarray of int
+        Place of each cadence within its integration.
+    typical : np.ndarray
+        Median spacing after the cadences of each place [minutes].
+    """
+    jd = np.asarray(jd, float)
+    place = np.zeros(len(jd), int)
+    if integration is not None and len(integration) == len(jd):
+        integration = np.asarray(integration)
+        start = np.r_[True, integration[1:] != integration[:-1]]
+        first = np.maximum.accumulate(np.where(start, np.arange(len(jd)), 0))
+        place = np.arange(len(jd)) - first
+    spacing = np.diff(jd) * (24 * 60)
+    typical = np.full(place.max() + 1, np.median(spacing))
+    for index in range(len(typical)):
+        here = spacing[place[:-1] == index]
+        if len(here):
+            typical[index] = np.median(here)
+    return place, typical
+
+
+def cadence_durations(jd, integration=None):
+    """Duration that each cadence stands for [minutes]: the time until the
+    next cadence, capped at the typical spacing of its place
+    (`typical_spacing`) so that gaps from dropped frames do not count. The
+    last cadence gets the typical spacing of its place.
+
+    Parameters
+    ----------
+    jd : np.ndarray
+        Cadence times [JD], at least 2.
+    integration : np.ndarray, optional
+        Integration of each cadence (NIRDA).
+
+    Returns
+    -------
+    np.ndarray
+        Minutes per cadence.
+    """
+    place, typical = typical_spacing(jd, integration)
+    cap = typical[place]
+    spacing = np.diff(np.asarray(jd, float)) * (24 * 60)
+    return np.append(np.minimum(spacing, cap[:-1]), cap[-1])
+
+
+def time_within_fraction(
+    jd, distance, threshold, total_minutes, integration=None
+):
     """Fraction of an observation that `distance` is below `threshold`.
 
-    Each cadence is weighted by the time until the next cadence, capped at
-    the median cadence spacing so that gaps from dropped frames count against
-    the fraction. The last cadence is given the median spacing. NaN distances
-    (e.g. no valid pointing) never count as within `threshold`.
+    Each cadence is weighted by its duration (`cadence_durations`): the
+    time until the next cadence, capped at the typical spacing so that gaps
+    from dropped frames count against the fraction. NaN distances (e.g. no
+    valid pointing) never count as within `threshold`.
 
     Parameters
     ----------
@@ -44,6 +116,8 @@ def time_within_fraction(jd, distance, threshold, total_minutes):
         Maximum distance to count a cadence as within.
     total_minutes : float
         Duration of the observation [minutes].
+    integration : np.ndarray, optional
+        Integration of each cadence (NIRDA).
 
     Returns
     -------
@@ -52,13 +126,9 @@ def time_within_fraction(jd, distance, threshold, total_minutes):
     """
     if (len(jd) == 0) or (total_minutes <= 0):
         return 0.0
-    cadence_minutes = np.diff(jd) * (24 * 60)
-    typical_minutes = (
-        np.median(cadence_minutes) if len(cadence_minutes) else total_minutes
-    )
-    durations = np.append(
-        np.minimum(cadence_minutes, typical_minutes), typical_minutes
-    )
+    durations = np.array([total_minutes])
+    if len(jd) > 1:
+        durations = cadence_durations(jd, integration)
     within_minutes = durations[distance < threshold].sum()
     # The last cadence's assumed duration can overrun the file end time.
     return float(min(within_minutes / total_minutes, 1.0))
@@ -84,6 +154,8 @@ class Inspector(ABC):
         self.score()
 
     def score(self) -> None:
+        """Add the cards of `calculate` to the primary header. Entries
+        that are None (values left out by `card`) are skipped."""
 
         cards = self.calculate()
 
@@ -91,6 +163,7 @@ class Inspector(ABC):
             raise TypeError(
                 "The calculate() method for this score class must return a list"
             )
+        cards = [card for card in cards if card is not None]
 
         if not all(isinstance(card, fits.Card) for card in cards):
             raise TypeError(
@@ -98,6 +171,42 @@ class Inspector(ABC):
             )
 
         self.hdulist[0].header.extend(cards)
+
+    def card(self, keyword, value, comment):
+        """A header card, or None when `value` is a NaN or infinite float.
+
+        FITS headers cannot hold such values (astropy refuses them), so the
+        card is left out and the value stays missing; a warning names it.
+
+        Parameters
+        ----------
+        keyword, comment : str
+        value : object
+
+        Returns
+        -------
+        astropy.io.fits.Card or None
+        """
+        if isinstance(value, (float, np.floating)) and not np.isfinite(value):
+            logger.warning(
+                f"{type(self).__name__}: {keyword} is {value}; "
+                "the card is left out."
+            )
+            return None
+        return fits.Card(keyword, value, comment)
+
+    @property
+    def integration(self):
+        """Integration of each cadence (NIRDA ``INTEGRATION``), or None
+        when the file has no such per-frame array."""
+        if "INTEGRATION" not in self.hdulist:
+            return None
+        integration = np.asarray(self.hdulist["INTEGRATION"].data).ravel()
+        if "VECTORS" in self.hdulist and len(integration) != len(
+            self.hdulist["VECTORS"].data
+        ):
+            return None
+        return integration
 
     @abstractmethod
     def calculate(self) -> list[fits.Card]:
@@ -111,25 +220,16 @@ class BackgroundInspector(Inspector):
     """
 
     def calculate(self):
-        bkg10, bkg50, bkg90 = np.nanpercentile(
-            self.hdulist["BACKGROUND"].data.ravel(), [10, 50, 90]
-        )
+        background = np.asarray(self.hdulist["BACKGROUND"].data).ravel()
+        background = background[np.isfinite(background)]
+        # Without a finite background the cards are left out.
+        if len(background) == 0:
+            return []
+        bkg10, bkg50, bkg90 = np.percentile(background, [10, 50, 90])
         return [
-            fits.Card(
-                "BKG10",
-                bkg10,
-                "10th percentile of Background",
-            ),
-            fits.Card(
-                "BKG50",
-                bkg50,
-                "50th percentile of Background",
-            ),
-            fits.Card(
-                "BKG90",
-                bkg90,
-                "90th percentile of Background",
-            ),
+            self.card("BKG10", bkg10, "10th percentile of Background"),
+            self.card("BKG50", bkg50, "50th percentile of Background"),
+            self.card("BKG90", bkg90, "90th percentile of Background"),
         ]
 
 
@@ -171,10 +271,14 @@ class PositionOnTargetInspector(Inspector):
             .value
         )
         centered_cards = [
-            fits.Card(
+            self.card(
                 f"TCENT{threshold}",
                 time_within_fraction(
-                    vectors["jd"], center_distance, threshold, file_minutes
+                    vectors["jd"],
+                    center_distance,
+                    threshold,
+                    file_minutes,
+                    self.integration,
                 ),
                 f"Fraction of time target within {threshold} px of center",
             )
@@ -186,7 +290,7 @@ class PositionOnTargetInspector(Inspector):
             / (self.hdulist["APERTURE"].data & 2 == 2).sum()
         )
         return [
-            fits.Card(
+            self.card(
                 "APCOMP1",
                 100 * apcomp,
                 "Aperture Completeness Metric 1",
@@ -230,34 +334,38 @@ class TimeOnTargetInspector(Inspector):
             self.hdulist["VECTORS"].data["avg_dec"]
         )
         # Each frame stands for one cadence (e.g. 6.16 s for a 4.74 s NIRDA
-        # exposure), so usable time counts cadences.
+        # exposure), so usable time counts cadences. With more than 2
+        # groups, the differences of an integration share its cadence.
         jd = self.hdulist["VECTORS"].data["jd"]
         cadence = np.median(self.hdulist["VECTORS"].data["exptime"])
         if len(jd) > 1:
-            cadence = np.median(np.diff(jd)) * 86400
+            cadence = typical_spacing(jd, self.integration)[1].mean() * 60
+        vitl_jd = jd[k]
+        vitl_minutes = 0.0
+        if len(vitl_jd):
+            vitl_minutes = (vitl_jd[-1] - vitl_jd[0]) * (24 * 60)
+        vitl_frames = self.hdulist["VECTORS"].data["vitl_frames_count"].sum()
+        vitl_missing = np.nan
+        if vitl_frames > 0:
+            vitl_missing = (
+                self.hdulist["VECTORS"].data["vitl_missing_frames"].sum()
+                / vitl_frames
+            )
 
         return [
             fits.Card(
                 "SRT_DATE", self.hdulist.start_time.isot, "File Start Date"
             ),
             fits.Card("END_DATE", self.hdulist.end_time.isot, "File End Date"),
-            fits.Card(
+            self.card(
                 "FILETIME",
                 (self.hdulist.end_time - self.hdulist.start_time)
                 .to(u.minute)
                 .value,
                 "Time the file is observed for in minutes",
             ),
-            fits.Card(
-                "VITLTIME",
-                (
-                    self.hdulist["VECTORS"].data["jd"][k][-1]
-                    - self.hdulist["VECTORS"].data["jd"][k][0]
-                )
-                * (24 * 60),
-                "Time VITL was on in minutes",
-            ),
-            fits.Card(
+            self.card("VITLTIME", vitl_minutes, "Time VITL was on in minutes"),
+            self.card(
                 "ONTARG",
                 100
                 * (
@@ -266,7 +374,7 @@ class TimeOnTargetInspector(Inspector):
                 / self.hdulist["VECTORS"].header["NAXIS2"],
                 "Percentage On Target",
             ),
-            fits.Card(
+            self.card(
                 "NKEEPOUT",
                 100
                 * (
@@ -275,7 +383,7 @@ class TimeOnTargetInspector(Inspector):
                 ),
                 "Percentage of time NIRDA keepout obeyed",
             ),
-            fits.Card(
+            self.card(
                 "VKEEPOUT",
                 100
                 * (
@@ -284,11 +392,8 @@ class TimeOnTargetInspector(Inspector):
                 ),
                 "Percentage of time VISDA keepout obeyed",
             ),
-            fits.Card(
-                "VITLMISS",
-                self.hdulist["VECTORS"].data["vitl_missing_frames"].sum()
-                / (self.hdulist["VECTORS"].data["vitl_frames_count"]).sum(),
-                "Fraction of VITL samples missing",
+            self.card(
+                "VITLMISS", vitl_missing, "Fraction of VITL samples missing"
             ),
             fits.Card(
                 "TARGTIME",
@@ -353,48 +458,51 @@ class SNRInspector(Inspector):
                 - self.hdulist["BACKGROUND"].data[:, :, None]
             )
 
-            idx = np.unique(
-                self.hdulist["INTEGRATION"].data, return_index=True
-            )[1]
-            lc = (f * aperture[None, :, :]).sum(axis=(1, 2))[idx]
+            # One value per frame, as `k`: with more than 2 groups an
+            # integration gives several frames (differences).
+            lc = (f * aperture[None, :, :]).sum(axis=(1, 2))
             k &= self.hdulist.time.jd > (
                 self.hdulist.time.jd[0] + (5 / (24 * 60))
             )
 
-        if not k.any():
-            precision = 0
-        else:
-            precision = (
-                np.nanmedian(
-                    np.hypot(
-                        df.err_ra[k] * np.cos(np.radians(df.avg_dec[k])),
-                        df.err_dec[k],
-                    )
-                )
-                * 3600
-            )
-        # Without usable cadences or target pixels the flux scores are 0.
-        if not (k.any() and aperture.any()):
+        error = np.hypot(
+            df.err_ra.values * np.cos(np.radians(df.avg_dec.values)),
+            df.err_dec.values,
+        )
+        error = error[k & np.isfinite(error)]
+        precision = np.median(error) * 3600 if len(error) else 0
+        # Without usable cadences, finite flux or target pixels the flux
+        # scores are 0.
+        valid = k & np.isfinite(lc)
+        if not (valid.any() and aperture.any()):
             lc_med = 0
             lc_mad = 0
             max_pix_val = 0
         else:
-            lc_med = np.nanmedian(lc[k])
-            lc_mad = np.nanmedian(np.abs(np.diff(lc[k]) / np.sqrt(2))) * 1.486
-            max_pix_val = np.nanmedian(f[k][:, aperture], axis=0).max()
+            lc_med = np.median(lc[valid])
+            lc_mad = 0
+            if valid.sum() > 1:
+                lc_mad = (
+                    np.median(np.abs(np.diff(lc[valid]) / np.sqrt(2))) * 1.486
+                )
+            with warnings.catch_warnings():
+                # Pixels that are NaN in every valid frame.
+                warnings.simplefilter("ignore", RuntimeWarning)
+                pixels = np.nanmedian(f[valid][:, aperture], axis=0)
+            pixels = pixels[np.isfinite(pixels)]
+            max_pix_val = pixels.max() if len(pixels) else 0
 
-        cards = [
-            fits.Card("lc_med", lc_med, "Median light curve flux value"),
-            fits.Card("lc_mad", lc_mad, "MAD light curve flux value"),
-            fits.Card(
+        return [
+            self.card("lc_med", lc_med, "Median light curve flux value"),
+            self.card("lc_mad", lc_mad, "MAD light curve flux value"),
+            self.card(
                 "max_pix", max_pix_val, "Maximum pixel flux value in aperture"
             ),
-            fits.Card("PRECSN", precision, "Pointing precision [arcsecond]"),
-            fits.Card(
+            self.card("PRECSN", precision, "Pointing precision [arcsecond]"),
+            self.card(
                 "exptime0", self.hdulist.exptime[0].value, "Exposure time [s]"
             ),
         ]
-        return cards
 
 
 def inspect_file(hdulist):

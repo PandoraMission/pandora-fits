@@ -156,6 +156,58 @@ def test_acquired_duration_counts_complete_integrations():
     assert get_nirda_acquired_duration(header, 1) == 0
 
 
+def test_window_without_corner_is_refused():
+    # Nine all-reads files of March to June 2026 record a (0, 0) corner.
+    data = ramp_groups(100.0)
+    with pytest.raises(ValueError, match="corner missing"):
+        flight_level0(data, column=0, row=0).fix()
+    # Windows anywhere else are kept, the March and April ones included.
+    for column, row in [(1968, 824), (1855, 1107), (1737, 907)]:
+        assert flight_level0(data, column=column, row=row).fix().fixed
+
+
+@pytest.mark.parametrize(
+    "column, row, posx, posy, inside",
+    [
+        # The science window and the April 13-15 2026 window.
+        (1737, 959, 1776.0, 1086.5, True),
+        (1737, 907, 1776.0, 1086.6, True),
+        # March 2026: the target sat near column 2007.
+        (1968, 824, 2007.5, 1033.0, True),
+        # April 6-10 2026: the target is 79 columns left of the window.
+        (1855, 1107, 1776.0, 1086.4, False),
+        # A window far below the whole trace.
+        (1737, 1300, 1776.0, 1086.5, False),
+    ],
+)
+def test_target_must_be_in_window(column, row, posx, posy, inside):
+    hdulist = NIRDALevel1HDUList(
+        fits.HDUList(
+            [
+                fits.PrimaryHDU(
+                    header=fits.Header(
+                        [("ROISTRTX", column), ("ROISTRTY", row)]
+                    )
+                ),
+                fits.ImageHDU(np.zeros((2, 400, 80)), name="SCIENCE"),
+                fits.BinTableHDU.from_columns(
+                    [
+                        fits.Column("posx", "D", array=np.full(3, posx)),
+                        fits.Column("posy", "D", array=np.full(3, posy)),
+                    ],
+                    name="VECTORS",
+                ),
+            ]
+        ),
+        validate=False,
+    )
+    if inside:
+        hdulist._check_target_in_window()
+    else:
+        with pytest.raises(ValueError, match="Target outside"):
+            hdulist._check_target_in_window()
+
+
 def test_difference_sample_corrects_nonlinearity():
     beta = pf.NIRDAReference.get_nonlin_parameters()["beta"].value
     rate = np.array([[10.0, 300.0], [1000.0, 2000.0]])
@@ -260,3 +312,152 @@ def test_replace_temporal_outliers():
     # A second call changes nothing.
     hdulist._replace_temporal_outliers()
     assert hdulist[0].header["NOUTLIER"] == 1
+
+
+# Readouts with any number of groups: (READS, GRPSAVGD).
+READOUTS = [(1, 1), (4, 1), (4, 0)]
+
+
+def ramp_level0(groups, reads, averaged, rate, integrations=3):
+    """Level 0 of a constant ``rate`` with the flight timing of
+    `flight_level0` (1 drop after the reset, 16 between groups) and any
+    number of groups and reads."""
+    drops2 = 16
+    # Frames from the reset to each read: the drop, then the groups.
+    offsets = np.array(
+        [
+            1 + g * (reads + drops2) + r + 1
+            for g in range(groups)
+            for r in range(reads)
+        ],
+        float,
+    ).reshape(groups, reads)
+    signal = rate[None, None] * (offsets * FRAME_SECONDS)[:, :, None, None]
+    counts = 10000 + signal
+    if averaged:
+        counts = counts.mean(axis=1, keepdims=True)
+    counts = np.round(counts.reshape(-1, *rate.shape)).astype(np.uint16)
+    data = np.concatenate([counts] * integrations)
+    hdulist = flight_level0(data)
+    header = hdulist[0].header
+    header["INTEGRTS"] = integrations
+    header["GRPS"] = groups
+    header["READS"] = reads
+    header["GRPSAVGD"] = averaged
+    header["DROPS2"] = drops2
+    header["FRMSEXP"] = integrations * groups * reads
+    header["FRMSACQ"] = integrations * groups * reads
+    return hdulist
+
+
+@pytest.mark.parametrize("groups", [2, 3, 4, 6])
+@pytest.mark.parametrize("reads, averaged", READOUTS)
+def test_difference_sample_any_groups(groups, reads, averaged):
+    rate = np.array([[10.0, 300.0], [1000.0, 2000.0]])
+    spacing = (reads + 16) * FRAME_SECONDS
+    level1 = ramp_level0(groups, reads, averaged, rate).difference_sample(
+        linearize=False
+    )
+    # One rate per pair of consecutive groups, the reads averaged.
+    nframes = 3 * (groups - 1)
+    assert level1["SCIENCE"].data.shape == (nframes, 2, 2)
+    assert np.allclose(level1["SCIENCE"].data, rate, atol=0.3)
+    assert np.array_equal(
+        level1["INTEGRATION"].data, np.repeat(np.arange(3), groups - 1)
+    )
+    assert np.allclose(level1["EXPTIME"].data, spacing)
+    time = level1["TIME"].data.reshape(3, groups - 1)
+    # JD values hold about 40 us.
+    assert np.allclose(np.diff(time, axis=1) * 86400, spacing, atol=1e-3)
+    assert np.all(np.diff(level1["TIME"].data) > 0)
+
+    fowler = ramp_level0(groups, reads, averaged, rate).fowler_sample(
+        linearize=False
+    )
+    assert fowler["SCIENCE"].data.shape == (3, 2, 2)
+    assert np.allclose(fowler["SCIENCE"].data, rate, atol=0.3)
+    assert np.allclose(fowler["EXPTIME"].data, (groups - 1) * spacing)
+    # The Fowler and difference rates of an integration share its middle.
+    assert np.allclose(fowler["TIME"].data, time.mean(axis=1))
+
+    if reads > 1 and not averaged:
+        every = ramp_level0(groups, reads, averaged, rate).difference_sample(
+            linearize=False, average_reads=False
+        )
+        assert every["SCIENCE"].data.shape == (3 * groups * (reads - 1), 2, 2)
+        # Rounding the counts costs up to 1 / 0.237 ct/s.
+        assert np.allclose(every["SCIENCE"].data, rate, atol=4.3)
+
+
+@pytest.mark.parametrize("groups", [2, 3, 4, 6])
+@pytest.mark.parametrize("reads, averaged", READOUTS)
+def test_truncated_file_any_groups(groups, reads, averaged):
+    # A file cut one resultant into its third integration keeps two.
+    header = ramp_level0(groups, reads, averaged, np.ones((2, 2)))[0].header
+    per_integration = groups if averaged else groups * reads
+    assert get_nirda_acqd_ints(header, 3 * per_integration) == 3
+    assert get_nirda_acqd_ints(header, 2 * per_integration + 1) == 2
+    # Each integration: the reset (253 frames, then 1), 1 drop, the reads
+    # and 16 drops between groups.
+    ramp = groups * reads + 16 * (groups - 1)
+    end = (253 + 1 + ramp + 1 + 1 + ramp) * FRAME_SECONDS
+    assert get_nirda_acquired_duration(
+        header, 2 * per_integration + 1
+    ) == pytest.approx(end)
+
+
+def pointing_level1(astrometry):
+    """Level 1 with a header pointing and an ASTROMETRY table of
+    ``astrometry`` (RA, Dec, roll) rows."""
+    header = fits.Header(
+        [
+            ("TELESCOP", "NASA Pandora"),
+            ("INSTRMNT", "NIRDA"),
+            ("PFCLASS", "NIRDALevel1HDUList"),
+            ("RA", 100.0),
+            ("DEC", -5.0),
+            ("ROLL", 10.0),
+            ("TARG_RA", 100.0),
+            ("TARG_DEC", -5.0),
+            ("ROISTRTX", 1737),
+            ("ROISTRTY", 959),
+        ]
+    )
+    rows = np.asarray(astrometry, float).reshape(-1, 3)
+    jd = 2461300.0 + np.arange(len(rows)) / 86400
+    table = fits.BinTableHDU.from_columns(
+        [fits.Column("JD", "D", array=jd)]
+        + [
+            fits.Column(name, "D", array=rows[:, index])
+            for index, name in enumerate(
+                ["RightAscension", "Declination", "Rotation"]
+            )
+        ],
+        name="ASTROMETRY",
+    )
+    return NIRDALevel1HDUList(
+        fits.HDUList(
+            [
+                fits.PrimaryHDU(header=header),
+                fits.ImageHDU(np.zeros((2, 4, 4)), name="SCIENCE"),
+                table,
+            ]
+        ),
+        validate=False,
+    )
+
+
+def test_wcs_without_valid_astrometry():
+    # No valid astrometry sample: the WCS falls back to the header pointing
+    # (the median of no samples is NaN, which stopped Level 2).
+    reference = pointing_level1([100.0, -5.0, 10.0])
+    reference._append_wcs()
+    empty = pointing_level1([[np.nan, np.nan, np.nan], [0.0, 0.0, 0.0]])
+    empty._append_wcs()
+    assert np.isfinite(empty[0].header["POSX"])
+    assert empty[0].header["POSX"] == pytest.approx(
+        reference[0].header["POSX"]
+    )
+    assert empty[0].header["POSY"] == pytest.approx(
+        reference[0].header["POSY"]
+    )

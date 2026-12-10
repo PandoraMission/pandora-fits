@@ -125,6 +125,53 @@ def test_wavelength_solution_from_red_edge():
 
 
 @pytest.mark.parametrize(
+    "row0, n_rows, target, wcs_offset",
+    [
+        # 80 x 256 science window, 80 x 250 (June to August 2026) and the
+        # 80 x 400 windows of March and April 2026, which put the target
+        # 200 rows from their first row.
+        (959, 256, 127.6, 1.5),
+        (962, 250, 124.6, 1.5),
+        (824, 400, 200.3, 1.5),
+        (1107, 400, 200.3, 1.5),
+        # An edge inside the expected plateau: the WCS row is 5.5 rows low
+        # (3.7 in the March 2026 files).
+        (824, 400, 212.5, 5.5),
+    ],
+)
+def test_red_edge_follows_the_target_row(row0, n_rows, target, wcs_offset):
+    anchor = fits.getheader(NIRDAReference.pixel_position_file)["REDEDGE"]
+    edge = target + anchor
+    rows, columns = np.arange(n_rows), np.arange(80)
+    spectrum = 100 / (1 + np.exp(-(rows - edge)))
+    trace = np.exp(-0.5 * ((columns - 40) / 2) ** 2)
+    image = 50 + spectrum[:, None] * trace[None, :]
+    # The WCS puts the target below the edge's target row.
+    wcs_posy = row0 + target - wcs_offset
+    header = fits.Header(
+        [
+            ("ROISTRTX", 1737),
+            ("ROISTRTY", row0),
+            ("ROISIZEY", n_rows),
+            ("POSY", wcs_posy),
+        ]
+    )
+    vectors = fits.BinTableHDU.from_columns(
+        [
+            fits.Column("posx", "D", array=np.full(5, 1737 + 41.0)),
+            fits.Column("posy", "D", array=np.full(5, wcs_posy)),
+        ],
+        name="VECTORS",
+    )
+    science = fits.ImageHDU(np.repeat(image[None], 5, 0), name="SCIENCE")
+    hdulist = NIRDALevel1HDUList(
+        fits.HDUList([fits.PrimaryHDU(header=header), science, vectors]),
+        validate=False,
+    )
+    assert np.isclose(hdulist.red_edge_posy(), row0 + target, atol=0.05)
+
+
+@pytest.mark.parametrize(
     "reference, column, magnitudes",
     [
         (NIRDAReference, "j_m", [9.0, None, np.nan, 11.0]),

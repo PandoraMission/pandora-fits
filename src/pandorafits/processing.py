@@ -188,15 +188,43 @@ class ProcessingMixins:
         self.append(fits.CompImageHDU(quality, name="QUALITY"))
 
     def _append_background(self):
+        """Append BACKGROUND (`get_bkg`) and, for classes with
+        `get_bkg_shape` (NIRDA), BACKGROUND_SHAPE: the static sky correction
+        across the subarray. The sky of a pixel is `sky_model`."""
         logger.info("Appending background")
         bkg = self.get_bkg()
+        unit = self["SCIENCE"].header.cards["UNIT"]
         self.append(
             fits.CompImageHDU(
                 bkg,
                 name="BACKGROUND",
-                header=fits.Header([self["SCIENCE"].header.cards["UNIT"]]),
+                header=fits.Header([unit]),
             ),
         )
+        if hasattr(self, "get_bkg_shape"):
+            shape, cards = self.get_bkg_shape()
+            header = fits.Header([unit])
+            for card in cards:
+                header[card[0]] = card[1:]
+            self.append(
+                fits.CompImageHDU(
+                    shape, name="BACKGROUND_SHAPE", header=header
+                ),
+            )
+
+    def sky_model(self):
+        """Sky of every SCIENCE pixel and frame [ct/s/pix]: BACKGROUND
+        broadcast over the subarray, plus BACKGROUND_SHAPE when present."""
+        science_shape = self["SCIENCE"].data.shape
+        level = np.asarray(self["BACKGROUND"].data, float)
+        level = level.reshape(
+            level.shape + (1,) * (len(science_shape) - level.ndim)
+        )
+        sky = np.broadcast_to(level, science_shape)
+        if "BACKGROUND_SHAPE" in self:
+            shape = np.asarray(self["BACKGROUND_SHAPE"].data, float)
+            sky = sky + shape[None]
+        return sky
 
     def _append_wavelength(self, max_edge_offset=6.0):
         """Append WAVELENGTH_SOLUTION: wavelength per row from the target
@@ -246,14 +274,23 @@ class ProcessingMixins:
 
     def _append_wcs(self):
         logger.info("Applying WCS")
+        k = np.zeros(0, bool)
         if "ASTROMETRY" in self:
-            logger.info("Applying WCS from astrometry extension")
-
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 _, ra, dec, rot = self.astrometry
                 k = np.isfinite(ra) & np.isfinite(dec) & np.isfinite(rot)
                 k &= (ra != 0) & (dec != 0) & (rot != 0)
+            if not k.any():
+                # The median of no samples is NaN, which a header refuses.
+                logger.warning(
+                    "No valid astrometry samples; the WCS uses the pointing "
+                    "in the header."
+                )
+        if k.any():
+            logger.info("Applying WCS from astrometry extension")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
                 # RA and roll wrap at 360 deg.
                 wcs = self.reference.get_wcs_from_VITL(
                     circular_median_deg(ra[k]),
@@ -665,7 +702,9 @@ class ProcessingMixins:
             # Field ROIs with a star are kept in FIELD_* extensions.
             field_hdus = new.field_hdus(new._central_target_index)
             new = new.split_target()
-            new.pop("STAR_TABLE")
+            # The March 2026 files have no STAR_TABLE (`field_catalog`).
+            if "STAR_TABLE" in new:
+                new.pop("STAR_TABLE")
             new[0].header["ROISTRTX"] = (
                 new["ROI_TABLE"].data["StarROI_StartX"][0]
                 + new[0].header["ROISTRTX"]
@@ -696,6 +735,7 @@ class ProcessingMixins:
             # before BACKGROUND.
             new._divide_flat()
             new._append_vectors()
+            new._check_target_in_window()
             # vectors update wcs
             new._append_wcs()
             new._append_quality()

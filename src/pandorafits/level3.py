@@ -14,6 +14,7 @@ from pandoraref import __version__ as prversion
 from . import FORMATSDIR, __version__
 from .fits import PandoraHDUList
 from .io import register_hdulist
+from .nirda import GUARD_BAND, TRACE_BAND
 from .visda import APERTURE_GROW, CORE_RADII, MASK_BAD_BEYOND
 
 __all__ = ["Level3HDUList"]
@@ -61,21 +62,30 @@ SHAPE_COLUMNS = [
 ]
 
 # Frame QUALITY bits: the pipeline's frame cuts that need no knowledge of
-# the transit. NIRDA uses SETTLING, BACKGROUND and POINTING; VISDA uses
-# BACKGROUND, POINTING and ROI_EDGE.
+# the transit. NIRDA uses SETTLING, BACKGROUND, POINTING and FILLED; VISDA
+# uses BACKGROUND, POINTING and ROI_EDGE.
 SETTLING = 1
 HIGH_BACKGROUND = 2
 POINTING = 4
 ROI_EDGE = 8
+FILLED = 16
 # SETTLING: frames within this time [min] of the file's first frame.
 SETTLING_MINUTES = 2.0
-# BACKGROUND: more than this [ct/s/pixel] above the observation's quiet
-# level (its BACKGROUND_PERCENTILE percentile). The quiet level changes with
-# the detector temperature and the sky (VISDA 22 to 32 ct/s/pixel on HD
-# 209458), so a fixed limit cuts whole quiet observations. On HD 209458b the
-# point-to-point scatter grows above about 40 for both detectors.
-MAX_BACKGROUND = {"NIRDA": 40.0, "VISDA": 40.0}
+# BACKGROUND: the excess is measured from the observation's quiet level
+# (its BACKGROUND_PERCENTILE percentile), which changes with the detector
+# temperature and the sky (VISDA 22 to 32 ct/s/pixel on HD 209458).
 BACKGROUND_PERCENTILE = 10
+# BACKGROUND: a frame is flagged when BACKGROUND_ERROR times its excess
+# over the quiet level, summed over the aperture, is more than its
+# expected noise (photons of the target and of the quiet sky in the
+# aperture). BACKGROUND_ERROR is the fraction of the excess left as error
+# in the aperture sum. The growth of the residual scatter with the excess
+# gives 0.002 to 0.006 on both detectors (HD 189733, HD 209458, WASP-80,
+# K2-141). The old fixed limit (40 ct/s/pixel) cut 30% of the VISDA
+# frames of HD 189733, whose scatter was 5% above that of quiet frames.
+BACKGROUND_ERROR = 0.003
+# VISDA aperture of the flag: the 12-pixel circle (FLUX_U12).
+FLAG_RADIUS = 12
 # POINTING: NIRDA trace column more than this [pix] from its median, or
 # spectrum shifted more than this along the rows; VISDA centroid more than
 # this from its median.
@@ -85,6 +95,12 @@ MAX_OFFSET = {"NIRDA": 0.5, "VISDA": 1.0}
 MIN_CAPTURED = 0.97
 # ROI_EDGE (VISDA): EDGE above this.
 MAX_EDGE = 0.01
+# FILLED (NIRDA, every frame of the file): FILLFRAC, the mean NIRDA_TRACE
+# FILLED of the rows between the TRACE_BAND wavelengths, above this. Over
+# 1530 NIRDA Level 3 files of 2026-12-10 (telegraph mask over all frames)
+# the median is 0.017 and 98.6% are below 0.05; files with a mask spoiled
+# by a pointing excursion reached 0.13 to 0.20.
+MAX_FILL = 0.05
 
 
 def mid_times(hdulist):
@@ -128,45 +144,105 @@ def quality_column(quality):
     return fits.Column(name="QUALITY", format="J", array=quality)
 
 
-def high_background(background, limit):
-    """Frames whose background is more than `limit` above the quiet
-    level, and that level (the BACKGROUND_PERCENTILE percentile)."""
+def high_background(background, area, flux, exptime):
+    """Frames whose background error would exceed their noise.
+
+    The excess of each frame over the quiet level (the
+    BACKGROUND_PERCENTILE percentile) leaves an error of about
+    ``BACKGROUND_ERROR * excess * area`` in the aperture sum. A frame is
+    flagged when this is more than the photon noise of the target and the
+    quiet sky in the aperture.
+
+    Parameters
+    ----------
+    background : numpy.ndarray
+        Sky level per frame [ct/s/pix].
+    area : float
+        Aperture area [pix].
+    flux : numpy.ndarray
+        Target flux in the aperture per frame [ct/s].
+    exptime : numpy.ndarray or float
+        Exposure time per frame [s].
+
+    Returns
+    -------
+    high : numpy.ndarray of bool
+        Flagged frames.
+    quiet : float
+        Quiet level [ct/s/pix].
+    limit : float
+        Median largest allowed excess [ct/s/pix].
+    """
     background = np.asarray(background, float)
+    exptime = np.asarray(exptime, float)
     quiet = float(np.nanpercentile(background, BACKGROUND_PERCENTILE))
-    return ~(background - quiet < limit), quiet
+    typical = max(float(np.nanmedian(flux)), 0.0)
+    noise = np.sqrt((typical + area * max(quiet, 0.0)) / exptime)
+    limit = noise / (BACKGROUND_ERROR * area)
+    high = ~(background - quiet < limit)
+    return high, quiet, float(np.nanmedian(limit))
+
+
+def filled_fraction(spectra):
+    """FILLFRAC: the mean filled fraction (``filled`` of
+    `NIRDALevel2HDUList.extract_spectra`) of the rows between the
+    TRACE_BAND wavelengths, or of all rows without wavelengths; 1 when no
+    row has a profile."""
+    wavelength = np.asarray(spectra["wavelength"], float)
+    band = (wavelength > TRACE_BAND[0]) & (wavelength < TRACE_BAND[1])
+    if not band.any():
+        band[:] = True
+    filled = np.asarray(spectra["filled"], float)[band]
+    filled = filled[np.isfinite(filled)]
+    return float(filled.mean()) if len(filled) else 1.0
 
 
 def nirda_quality(hdulist, spectra, background):
-    """Frame QUALITY of a NIRDA file (SETTLING, HIGH_BACKGROUND, POINTING)
-    and the header cards that define it."""
+    """Frame QUALITY of a NIRDA file (SETTLING, HIGH_BACKGROUND, POINTING,
+    FILLED) and the header cards that define it."""
     middle = mid_times(hdulist)[0]
     quality = np.zeros(len(background), np.int32)
     minutes = (middle - middle.min()).to(u.min).value
     quality[minutes < SETTLING_MINUTES] |= SETTLING
-    high, quiet = high_background(background, MAX_BACKGROUND["NIRDA"])
+    valid = np.isfinite(spectra["aperture_flux"]).all(axis=0)
+    area = float(np.sum(spectra["aperture_width"][valid]))
+    flux = np.nansum(spectra["aperture_flux"][:, valid], axis=1)
+    exptime = u.Quantity(hdulist.exptime).to(u.s).value
+    high, quiet, limit = high_background(background, area, flux, exptime)
     quality[high] |= HIGH_BACKGROUND
     column = spectra["centroid_column"]
     steady = (np.abs(column - np.nanmedian(column)) < MAX_OFFSET["NIRDA"]) & (
         np.abs(spectra["row_shift"]) < MAX_OFFSET["NIRDA"]
     )
     quality[~steady] |= POINTING
+    fill = filled_fraction(spectra)
+    if fill > MAX_FILL:
+        quality |= FILLED
     cards = [
         ("QBIT1", "SETTLING", "within SETTLMIN of the first frame"),
-        ("QBIT2", "BACKGROUND", "BACKGROUND above BKGQUIET + MAXBKG"),
+        ("QBIT2", "BACKGROUND", "BKGERR x excess x BKGAREA > frame noise"),
         ("QBIT4", "POINTING", "COLUMN off its median or ROWSHIFT > MAXOFF"),
         ("SETTLMIN", SETTLING_MINUTES, "[min] settling time"),
         ("BKGQUIET", quiet, "[ct/s/pix] 10th percentile of BACKGROUND"),
-        ("MAXBKG", MAX_BACKGROUND["NIRDA"], "[ct/s/pix] largest excess"),
+        ("BKGERR", BACKGROUND_ERROR, "background error per unit excess"),
+        ("BKGAREA", area, "[pix] aperture area of the flag"),
+        ("MAXBKG", limit, "[ct/s/pix] median largest excess"),
         ("MAXOFF", MAX_OFFSET["NIRDA"], "[pix] largest trace offset"),
+        ("QBIT16", "FILLED", "FILLFRAC above MAXFILL (all frames)"),
+        ("FILLFRAC", fill, "mean FILLED of the 0.9-1.6 um rows"),
+        ("MAXFILL", MAX_FILL, "largest FILLFRAC"),
     ]
     return quality, cards
 
 
-def visda_quality(photometry, background):
+def visda_quality(photometry, background, exptime):
     """Frame QUALITY of a VISDA file (HIGH_BACKGROUND, POINTING, ROI_EDGE)
     and the header cards that define it."""
     quality = np.zeros(len(background), np.int32)
-    high, quiet = high_background(background, MAX_BACKGROUND["VISDA"])
+    area = np.pi * FLAG_RADIUS**2
+    high, quiet, limit = high_background(
+        background, area, photometry[f"flux_u{FLAG_RADIUS}"], exptime
+    )
     quality[high] |= HIGH_BACKGROUND
     offset = np.hypot(
         photometry["centroid_row"] - photometry["row"],
@@ -179,11 +255,13 @@ def visda_quality(photometry, background):
     quality[~steady] |= POINTING
     quality[~(photometry["edge"] < MAX_EDGE)] |= ROI_EDGE
     cards = [
-        ("QBIT2", "BACKGROUND", "BACKGROUND above BKGQUIET + MAXBKG"),
+        ("QBIT2", "BACKGROUND", "BKGERR x excess x BKGAREA > frame noise"),
         ("QBIT4", "POINTING", "offset > MAXOFF or CAPTURED low"),
         ("QBIT8", "ROI_EDGE", "EDGE above MAXEDGE"),
         ("BKGQUIET", quiet, "[ct/s/pix] 10th percentile of BACKGROUND"),
-        ("MAXBKG", MAX_BACKGROUND["VISDA"], "[ct/s/pix] largest excess"),
+        ("BKGERR", BACKGROUND_ERROR, "background error per unit excess"),
+        ("BKGAREA", area, "[pix] aperture area of the flag"),
+        ("MAXBKG", limit, "[ct/s/pix] median largest excess"),
         ("MAXOFF", MAX_OFFSET["VISDA"], "[pix] largest centroid offset"),
         ("MINCAPT", MIN_CAPTURED, "smallest CAPTURED / settled median"),
         ("MAXEDGE", MAX_EDGE, "largest EDGE"),
@@ -241,7 +319,8 @@ def visda_frame_columns(hdulist, photometry):
     background, and the predicted target position; and the QUALITY header
     cards."""
     background = hdulist["BACKGROUND"].data
-    quality, cards = visda_quality(photometry, background)
+    exptime = u.Quantity(hdulist.exptime).to(u.s).value
+    quality, cards = visda_quality(photometry, background, exptime)
     columns = [
         quality_column(quality),
         *[
@@ -259,19 +338,40 @@ def visda_frame_columns(hdulist, photometry):
 
 
 def nirda_spectra_hdus(spectra):
-    """NIRDA_FLUX (lobe-aperture flux per frame and row) and NIRDA_TRACE
-    (wavelength, trace column, aperture width and filled fraction per row)
-    from `NIRDALevel2HDUList.extract_spectra` with the lobe aperture."""
+    """NIRDA_FLUX (optimal flux per frame and row), NIRDA_FLUX_APER
+    (lobe-aperture flux per frame and row) and NIRDA_TRACE (wavelength,
+    trace column, aperture width, masked and filled fractions, residual
+    background and guard-band flux per row) from
+    `NIRDALevel2HDUList.extract_spectra` with the lobe aperture."""
     if spectra["aperture"] != "lobes":
         raise ValueError("Level 3 spectra use the lobe aperture.")
     flux = fits.ImageHDU(spectra["flux"], name="NIRDA_FLUX")
-    flux.header["UNIT"] = ("ct / s", "aperture flux per frame and row")
-    flux.header["APERTURE"] = ("LOBES", "box keeping both PSF lobes")
-    flux.header["LOBEDT"] = (
+    flux.header["UNIT"] = ("ct / s", "optimal flux per frame and row")
+    flux.header["EXTRACT"] = ("OPTIMAL", "profile-weighted (Horne 1986)")
+    flux.header["PROFILE"] = ("SHRUNK", "frame profiles shrunk to the median")
+    flux.header["SHRINKW"] = (
+        spectra["shrink_weight"],
+        "frame profile weight (0 median, 1 frame)",
+    )
+    flux.header["NOISEA"] = (
+        spectra["noise"][0],
+        "[(ct/s)^2] pixel variance a + b level: a",
+    )
+    flux.header["NOISEB"] = (spectra["noise"][1], "[ct/s] b")
+    flux.header["CONTAM"] = (
+        spectra["contamination"],
+        "guard-band flux / aperture flux",
+    )
+    flux.header["GUARDIN"] = (GUARD_BAND[0], "[pix] guard band inner edge")
+    flux.header["GUARDOUT"] = (GUARD_BAND[1], "[pix] guard band outer edge")
+    aperture = fits.ImageHDU(spectra["aperture_flux"], name="NIRDA_FLUX_APER")
+    aperture.header["UNIT"] = ("ct / s", "aperture flux per frame and row")
+    aperture.header["APERTURE"] = ("LOBES", "box keeping both PSF lobes")
+    aperture.header["LOBEDT"] = (
         spectra["lobe_dt"],
         "[K] mirror dT of the aperture",
     )
-    flux.header["LOBEMARG"] = (
+    aperture.header["LOBEMARG"] = (
         spectra["lobe_margin"],
         "lobe widths kept beyond each lobe",
     )
@@ -296,10 +396,18 @@ def nirda_spectra_hdus(spectra):
                 array=spectra["aperture_width"],
             ),
             fits.Column(name="FILLED", format="D", array=spectra["filled"]),
+            fits.Column(name="MASKED", format="D", array=spectra["masked"]),
+            fits.Column(
+                name="BKGRESID",
+                format="D",
+                unit="ct / s",
+                array=spectra["background_residual"],
+            ),
+            fits.Column(name="CONTAM", format="D", array=spectra["guard"]),
         ],
         name="NIRDA_TRACE",
     )
-    return [flux, trace]
+    return [flux, aperture, trace]
 
 
 def visda_flux_hdu(photometry):
@@ -438,9 +546,10 @@ class Level3HDUList(PandoraHDUList):
     predicted target position (NIRDA also the spectrum's shift along the
     rows; VISDA also the PSF elongation, skew, core and captured fractions
     and the flux on the ROI edge). NIRDA also
-    has its spectra in an aperture that keeps both PSF lobes (NIRDA_FLUX,
-    frames by rows) and their wavelengths, trace and aperture widths
-    (NIRDA_TRACE); VISDA has the target's aperture fluxes
+    has its optimal spectra (NIRDA_FLUX, frames by rows), its spectra in
+    an aperture that keeps both PSF lobes (NIRDA_FLUX_APER), and their
+    wavelengths, trace, aperture widths, residual background and
+    guard-band flux (NIRDA_TRACE); VISDA has the target's aperture fluxes
     (VISDA_FLUX), its 33 x 33 pixel stamp per frame (VISDA_STAMP, with
     VISDA_STAMP_QUALITY) and, with field ROIs, the field stars (VISDA_FIELDS) and
     their fluxes and shapes per frame (VISDA_FIELD_FLUX). An incomplete

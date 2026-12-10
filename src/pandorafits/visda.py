@@ -1,11 +1,14 @@
 # Standard library
+import warnings
 from datetime import timedelta
 
 # Third-party
 import astropy.units as u
+import gaiaoffline
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from astropy.coordinates import Distance, SkyCoord
 from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
@@ -58,8 +61,8 @@ APERTURE_GROW = 2
 # Field ROIs: a star is detected when the peak of the median image,
 # smoothed over 5 x 5 pixels, is this many times the noise of that smoothed
 # image; sky pixels are farther than FIELD_SKY_RADIUS [pix] from the star;
-# an onboard catalog star (STAR_TABLE) within CATALOG_MATCH_RADIUS [pix] is
-# the field star.
+# the brightest catalog star (onboard STAR_TABLE, or Gaia DR3 without it)
+# within CATALOG_MATCH_RADIUS [pix] is the field star.
 DETECTION_SIGMA = 10.0
 FIELD_SKY_RADIUS = 15.0
 CATALOG_MATCH_RADIUS = 10.0
@@ -359,6 +362,74 @@ def sky_background(cube, bad, row, column, radius=FIELD_SKY_RADIUS):
     return np.median(cube[:, sky], axis=1)
 
 
+def gaia_field_catalog(gaia, wcs, time, corners, size):
+    """Gaia DR3 stars on the field ROIs, placed on the detector with the
+    file's WCS: the field catalog of files without an onboard STAR_TABLE.
+
+    Positions move with each star's proper motion and parallax from the
+    Gaia epoch (2016.0) to ``time``. Stars without a G magnitude, or more
+    than ``CATALOG_MATCH_RADIUS`` beyond every ROI, are left out.
+
+    Parameters
+    ----------
+    gaia : pandas.DataFrame
+        Gaia DR3 cone search (`gaiaoffline`, magnitudes): ``ra``, ``dec``,
+        ``pmra``, ``pmdec``, ``parallax``, ``radial_velocity`` and
+        ``phot_g_mean_mag``.
+    wcs : astropy.wcs.WCS
+        Detector WCS (column, row).
+    time : astropy.time.Time
+        Observation time.
+    corners : list of tuple
+        Detector (row, column) of each ROI's first pixel.
+    size : int
+        ROI side [pix].
+
+    Returns
+    -------
+    np.ndarray
+        (stars, 5): detector row and column, RA and Dec [deg], G magnitude.
+    """
+    gaia = gaia[np.isfinite(np.asarray(gaia["phot_g_mean_mag"], float))]
+    if not len(gaia):
+        return np.zeros((0, 5))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        coords = SkyCoord(
+            ra=np.asarray(gaia["ra"], float) * u.deg,
+            dec=np.asarray(gaia["dec"], float) * u.deg,
+            pm_ra_cosdec=gaia["pmra"].fillna(0).values * u.mas / u.year,
+            pm_dec=gaia["pmdec"].fillna(0).values * u.mas / u.year,
+            obstime=Time.strptime("2016", "%Y"),
+            distance=Distance(
+                parallax=gaia["parallax"].fillna(0).values * u.mas,
+                allow_negative=True,
+            ),
+            radial_velocity=gaia["radial_velocity"].fillna(0).values
+            * u.km
+            / u.s,
+        ).apply_space_motion(time)
+    column, row = wcs.world_to_pixel(coords)
+    margin = CATALOG_MATCH_RADIUS
+    on_roi = np.zeros(len(row), bool)
+    for row0, column0 in corners:
+        on_roi |= (
+            (row > row0 - margin)
+            & (row < row0 + size + margin)
+            & (column > column0 - margin)
+            & (column < column0 + size + margin)
+        )
+    return np.column_stack(
+        [
+            row,
+            column,
+            coords.ra.deg,
+            coords.dec.deg,
+            np.asarray(gaia["phot_g_mean_mag"], float),
+        ]
+    )[on_roi]
+
+
 @register_hdulist(
     lambda h: (
         h
@@ -570,7 +641,12 @@ class VISDALevel0HDUList(ReportMixins, PandoraHDUList):
                 & (y > (yc - 5))
                 & (y < (yc + self.ROI_size[1] + 5))
             ):
-                raise ValueError("Can not find target ROI.")
+                # In the May to July 2026 files the onboard ROIs often
+                # sit on brighter field stars and leave out the target.
+                raise ValueError(
+                    "Can not find target ROI: no ROI holds the target's WCS "
+                    f"position, column {float(x):.1f}, row {float(y):.1f}."
+                )
         return idx
 
     @property
@@ -779,9 +855,10 @@ class VISDALevel1HDUList(VISDALevel0HDUList):
         Each ROI is bias subtracted (times FRMPCOAD) and divided by EXPTIME;
         QUALITY is the pandoraref bad-pixel map. The star is the brightest
         source of the median image (`detect_star`); the sky of each frame is
-        measured away from it (`sky_background`). The onboard STAR_TABLE
-        catalog star nearest the star, within ``CATALOG_MATCH_RADIUS``,
-        gives its catalog position and magnitude.
+        measured away from it (`sky_background`). The brightest star of the
+        field catalog (`field_catalog`) within ``CATALOG_MATCH_RADIUS`` of
+        the star gives its catalog position and magnitude; the FIELD_TABLE
+        card ``CATSRC`` names the catalog.
 
         Parameters
         ----------
@@ -795,30 +872,12 @@ class VISDALevel1HDUList(VISDALevel0HDUList):
             (roi, row, column), FIELD_BACKGROUND (roi, frame) [ct/s/pixel]
             and FIELD_TABLE (one row per ROI); empty without a field star.
         """
-        hdr = self[0].header
         size = self.ROI_size[0]
         counts = self.data_list
         exptime = self.exptime.to(u.s).value[:, None, None]
         bias = full_reference_image(self.reference, "bias") * self.frmpcoad
         bad_pixel = full_reference_image(self.reference, "bad_pixel")
-        # Onboard catalog stars: detector row and column, RA, Dec and
-        # magnitude. STAR_TABLE is an ASCII table, whose columns cannot be
-        # read from an empty selection, so the columns are read first.
-        stars = self["STAR_TABLE"].data
-        catalog = np.column_stack(
-            [
-                np.asarray(stars[name], float)
-                for name in (
-                    "yCen",
-                    "xCen",
-                    "CatalogRA",
-                    "CatalogDec",
-                    "CatalogMag",
-                )
-            ]
-        )[np.asarray(stars["CatalogStar"]) == 1]
-        catalog[:, 0] += hdr["ROISTRTY"]
-        catalog[:, 1] += hdr["ROISTRTX"]
+        catalog, catalog_source = self.field_catalog()
 
         science, quality, background, table = [], [], [], []
         for roi, (row0, column0) in enumerate(self.ROI_corners):
@@ -838,11 +897,14 @@ class VISDALevel1HDUList(VISDALevel0HDUList):
                 catalog[:, 0] - (row0 + row),
                 catalog[:, 1] - (column0 + column),
             )
-            # RA, Dec, magnitude and distance of the matched catalog star.
+            # RA, Dec, magnitude and distance of the matched catalog star:
+            # the brightest one near the star, which is the brightest source
+            # of its ROI.
             matched = np.full(4, np.nan)
-            if len(distance) and distance.min() <= CATALOG_MATCH_RADIUS:
-                nearest = np.argmin(distance)
-                matched = (*catalog[nearest, 2:], distance[nearest])
+            near = np.flatnonzero(distance <= CATALOG_MATCH_RADIUS)
+            if len(near):
+                best = near[np.argmin(catalog[near, 4])]
+                matched = (*catalog[best, 2:], distance[best])
             science.append(rate)
             quality.append(bad_pixel[window])
             background.append(sky_background(rate, bad, row, column))
@@ -895,7 +957,84 @@ class VISDALevel1HDUList(VISDALevel0HDUList):
             name="FIELD_TABLE",
         )
         field_table.header["TARGROI"] = (target_index, "ROI of the target")
+        field_table.header["CATSRC"] = (
+            catalog_source,
+            "catalog of CATRA, CATDEC, CATMAG",
+        )
         return [field_science, field_quality, field_background, field_table]
+
+    def field_catalog(self):
+        """Catalog stars of the field ROIs, to identify the field stars.
+
+        The onboard STAR_TABLE lists the stars the flight software found,
+        with their measured detector position and onboard catalog RA, Dec
+        and magnitude (about Gaia G + 0.13). The March 2026 files have no
+        STAR_TABLE; their catalog is Gaia DR3 (`gaia_field_catalog`, from
+        the offline Gaia catalog), placed on the detector with the file's
+        WCS, with G magnitudes. Where both exist, the matched stars agree
+        within 0.3 arcsec and the WCS positions lie 2 to 3 pixels rms from
+        the onboard ones.
+
+        Returns
+        -------
+        catalog : np.ndarray
+            (stars, 5): detector row and column, RA and Dec [deg],
+            magnitude.
+        source : str
+            ``STAR_TABLE`` or ``GAIA_DR3``.
+        """
+        hdr = self[0].header
+        if "STAR_TABLE" in self:
+            # STAR_TABLE is an ASCII table, whose columns cannot be read
+            # from an empty selection, so the columns are read first.
+            stars = self["STAR_TABLE"].data
+            catalog = np.column_stack(
+                [
+                    np.asarray(stars[name], float)
+                    for name in (
+                        "yCen",
+                        "xCen",
+                        "CatalogRA",
+                        "CatalogDec",
+                        "CatalogMag",
+                    )
+                ]
+            )[np.asarray(stars["CatalogStar"]) == 1]
+            catalog[:, 0] += hdr["ROISTRTY"]
+            catalog[:, 1] += hdr["ROISTRTX"]
+            return catalog, "STAR_TABLE"
+
+        wcs = self.wcs
+        if wcs is None:
+            raise ValueError(
+                "VISDA file without STAR_TABLE: the Gaia field catalog needs "
+                "the WCS (`_append_wcs`)."
+            )
+        logger.info("No STAR_TABLE: field stars are matched to Gaia DR3.")
+        size = self.ROI_size[0]
+        # The cone holds every ROI corner, CATALOG_MATCH_RADIUS beyond.
+        margin = CATALOG_MATCH_RADIUS
+        corners = np.asarray(self.ROI_corners, float)
+        rows, columns = [], []
+        for row0, column0 in corners:
+            for row in (row0 - margin, row0 + size + margin):
+                for column in (column0 - margin, column0 + size + margin):
+                    rows.append(row)
+                    columns.append(column)
+        center = wcs.pixel_to_world(np.mean(columns), np.mean(rows))
+        radius = np.max(
+            wcs.pixel_to_world(columns, rows).separation(center).deg
+        )
+        with gaiaoffline.Gaia(photometry_output="magnitude") as gaia:
+            stars = gaia.conesearch(center.ra.deg, center.dec.deg, radius)
+        catalog = gaia_field_catalog(
+            stars.reset_index(drop=True),
+            wcs,
+            self.start_time,
+            self.ROI_corners,
+            size,
+        )
+        return catalog, "GAIA_DR3"
 
     def __to_l2__(self):
         return VISDALevel2HDUList(self)

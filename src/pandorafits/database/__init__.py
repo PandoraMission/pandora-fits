@@ -6,19 +6,12 @@ from pathlib import Path
 
 from .. import DATA_DIR
 
-# This strings ban files from being processed.
-# If a filename contains these strings it will be automatically skipped everywhere.
+# Files whose names contain these strings are skipped by the crawls. Project
+# Penguin files (``..._PROJECT_PENGUIN_...``) are flat-field calibration
+# exposures pointed at the Earth, with no target star; they make the
+# pandoraref NIRDA flat. There is no date limit.
 BANSTRINGS = [
     "PENGUIN",
-    "2025-",
-    "2026-01",
-    "2026-02",
-    "2026-03",
-    "2026-04",
-    "2026-05",
-    "2026-06",
-    "2026-07-0",
-    "2026-07-1",
 ]
 # Files in folders whose names contain these strings are skipped too.
 BANFOLDERS = [

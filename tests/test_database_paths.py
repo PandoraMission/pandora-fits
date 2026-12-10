@@ -81,8 +81,24 @@ def test_banned_files_and_folders(tmp_path, monkeypatch):
     monkeypatch.setattr("pandorafits.database.DATA_DIR", str(data))
     good = "2026-09-05__22-56-18_InfImg_TEST.fits"
     assert not is_banned(data / "pandora_20260905" / good)
-    # Banned file names and banned folders below the data directory.
-    assert is_banned(data / "pandora_20250905" / "2025-09-05_InfImg.fits")
+    # Files of any date are processed, the earliest flight data included.
+    for early in (
+        "2026-01-29__04-03-50_InfImg_3IATLAS_d0512x1024x0004_b1_e01_i01"
+        "_g01_d00_r04.fits",
+        "2026-03-12__20-46-11_VisSci_TOI-561b_d050_n009_f09378"
+        "_e000200000us.fits",
+        "2026-07-01__22-01-18_InfImg_HD_189733b_d0080x0250x0632_b1_e01"
+        "_i316_g02_d16_r04.fits",
+    ):
+        assert not is_banned(data / "pandora_20260312" / early)
+    # Project Penguin calibration files, and banned folders below the data
+    # directory.
+    assert is_banned(
+        data
+        / "pandora_20260624T224120_penguin02n"
+        / "2026-06-24__22-41-20_InfImg_PROJECT_PENGUIN_d0080x0400x0544_b1"
+        "_e01_i34_g01_d00_r16.fits"
+    )
     assert is_banned(data / "staging" / good)
     assert is_banned(data / "engineering_data" / "2026-09-05" / good)
     # The data directory's own path ("staging_area") and folder names

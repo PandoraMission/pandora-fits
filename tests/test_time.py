@@ -1,13 +1,15 @@
 # Third-party
 import numpy as np
+import pytest
 from astropy.io import fits
 
 # First-party/Local
 from pandorafits.nirda import NIRDALevel0HDUList
-from pandorafits.utils import convert_time
+from pandorafits.utils import convert_time, get_nirda_frame_time
 from pandorafits.visda import VISDALevel0HDUList
 
-FRAME_SECONDS = 0.237
+# The 80 x 256 science window: 92 x 258 pixels of 10 us (FRMTIME = 237).
+FRAME_SECONDS = 0.23736
 
 
 def make_nirda_level0(integrations=2):
@@ -17,7 +19,9 @@ def make_nirda_level0(integrations=2):
         [
             ("CORSTIME", 842115335),
             ("FINETIME", 0),
-            ("FRMTIME", FRAME_SECONDS * 1000),
+            ("FRMTIME", 237),
+            ("ROISIZEX", 80),
+            ("ROISIZEY", 256),
             ("EXPOSRES", 1),
             ("INTEGRTS", integrations),
             ("GRPS", 2),
@@ -42,6 +46,39 @@ def make_nirda_level0(integrations=2):
         ),
         validate=False,
     )
+
+
+@pytest.mark.parametrize(
+    "columns, rows, frmtime, expected",
+    [
+        (80, 256, 237, 0.23736),
+        (80, 250, 231, 0.23184),
+        (80, 400, 369, 0.36984),
+        (512, 1024, 5376, 5.37624),
+        # A window whose frame time does not truncate to FRMTIME.
+        (4, 3, 237, 0.237),
+    ],
+)
+def test_nirda_frame_time_from_window(columns, rows, frmtime, expected):
+    # FRMTIME is truncated to whole ms; flight headers of these windows.
+    header = fits.Header(
+        [("FRMTIME", frmtime), ("ROISIZEX", columns), ("ROISIZEY", rows)]
+    )
+    assert get_nirda_frame_time(header).to_value("s") == pytest.approx(
+        expected, abs=1e-9
+    )
+    del header["ROISIZEX"]
+    assert get_nirda_frame_time(header).to_value("s") == pytest.approx(
+        frmtime / 1000
+    )
+
+
+def test_nirda_times_do_not_drift():
+    # A full flight file: 310 integrations, 8,312 frames. Stamps from the
+    # truncated FRMTIME fell 3 s behind by the last read.
+    hdulist = make_nirda_level0(integrations=310).fix()
+    last = frames_after_start(hdulist, hdulist["TIME"].data[-1, -1, 0])
+    assert last == pytest.approx(8312 - 2, abs=1e-3)
 
 
 def frames_after_start(hdulist, time_jd):

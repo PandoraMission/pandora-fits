@@ -15,22 +15,39 @@ from pandorafits.database.level0 import Level0DataBase
 from pandorafits.database.level2 import Level2DataBase
 from pandorafits.database.level3 import Level3DataBase
 from pandorafits.level3 import (
+    BACKGROUND_ERROR,
+    FILLED,
     HIGH_BACKGROUND,
+    MAX_FILL,
+    MAX_OFFSET,
     MIN_CAPTURED,
     POINTING,
     ROI_EDGE,
     SETTLING,
+    SETTLING_MINUTES,
     Level3HDUList,
+    filled_fraction,
+    high_background,
+    nirda_quality,
     nirda_spectra_hdus,
     visda_quality,
 )
 from pandorafits.nirda import (
     BOX_WIDTH,
     LOBE_MARGIN,
+    MASK_MAX_OFFSET,
+    MASK_SETTLING_MINUTES,
+    MIN_MASK_FRAMES,
     NIRDALevel1HDUList,
     NIRDALevel2HDUList,
     dispersion_shift,
+    frame_differences,
+    frame_profiles,
     lobe_widths,
+    noise_model,
+    noisy_pixels,
+    quality_mask,
+    spatial_profile,
 )
 from pandorafits.utils import grow_mask
 from pandorafits.visda import VISDALevel2HDUList
@@ -98,6 +115,75 @@ def nirda_hdus(nframes, seed=0):
     return [
         fits.ImageHDU(science, name="SCIENCE"),
         fits.ImageHDU(quality, name="QUALITY"),
+        wavelength,
+        fits.ImageHDU(background, name="BACKGROUND"),
+    ]
+
+
+# A wider synthetic NIRDA subarray for the optimal extraction, the guard
+# band and the residual background: the trace of `nirda_hdus` near the
+# middle of 60 columns, without bad pixels.
+WIDE_COLUMNS = 60
+WIDE_SHIFT = 20.0
+
+
+def wide_star_flux(star):
+    """Star flux per row, with mean `star`."""
+    return star * row_flux_truth() / row_flux_truth().mean()
+
+
+def wide_nirda_hdus(
+    nframes,
+    star,
+    sky=5.0,
+    gain=None,
+    neighbor=0.0,
+    residual=0.0,
+    jitter=0.0,
+    seed=0,
+):
+    """SCIENCE, QUALITY, WAVELENGTH_SOLUTION and BACKGROUND extensions of
+    the wide subarray.
+
+    Parameters
+    ----------
+    nframes : int
+    star : float
+        Mean star flux per row [ct/s].
+    sky : float
+        Sky per pixel [ct/s], in BACKGROUND.
+    gain : float, optional
+        Pixel variance is (star + sky) / gain; without it, 0.3^2.
+    neighbor : float
+        Flux of a second trace 9 columns to the right, relative to the
+        star.
+    residual : float
+        Sky per pixel left in SCIENCE, not in BACKGROUND.
+    jitter : float
+        Standard deviation of the trace's shift in each frame [columns].
+    """
+    rng = np.random.default_rng(seed)
+    columns = np.arange(WIDE_COLUMNS)
+    center = trace_center_truth() + WIDE_SHIFT
+    moves = rng.normal(0, jitter, nframes) if jitter else np.zeros(nframes)
+    light = np.zeros((nframes, NIRDA_ROWS, WIDE_COLUMNS))
+    for shift, fraction in [(0.0, 1.0), (9.0, neighbor)]:
+        offset = columns[None, None, :] - center[None, :, None] - shift
+        offset = offset - moves[:, None, None]
+        profile = np.exp(-0.5 * (offset / TRACE_SIGMA) ** 2)
+        profile /= profile.sum(axis=2, keepdims=True)
+        light += fraction * wide_star_flux(star)[None, :, None] * profile
+    background = sky + rng.normal(0, 0.5, (nframes, NIRDA_ROWS))
+    shape = (nframes, NIRDA_ROWS, WIDE_COLUMNS)
+    expected = light + background[:, :, None] + residual
+    noise = 0.3 if gain is None else np.sqrt(np.clip(expected, 0, None) / gain)
+    science = expected + rng.normal(0, 1, shape) * noise
+    wavelength = nirda_hdus(1)[2]
+    return [
+        fits.ImageHDU(science, name="SCIENCE"),
+        fits.ImageHDU(
+            np.zeros((NIRDA_ROWS, WIDE_COLUMNS), np.int16), name="QUALITY"
+        ),
         wavelength,
         fits.ImageHDU(background, name="BACKGROUND"),
     ]
@@ -235,10 +321,12 @@ def field_hdus(nframes, seed=1):
     ]
 
 
-def level2(instrument, start, nframes, exptime, targ_id="A", ra=100.0):
+def level2(
+    instrument, start, nframes, exptime, targ_id="A", ra=100.0, images=None
+):
     """A small Level 2 file: frames of `exptime` seconds from `start`
     seconds after JD0, timed at mid-exposure, with the synthetic images of
-    `nirda_hdus` or `visda_hdus`."""
+    `nirda_hdus` or `visda_hdus`, or the extensions `images`."""
     middle = JD0 + (start + exptime * (np.arange(nframes) + 0.5)) / DAY
     time = fits.ImageHDU(middle, name="TIME")
     time.header["TIMEPIXR"] = 0.5
@@ -261,7 +349,9 @@ def level2(instrument, start, nframes, exptime, targ_id="A", ra=100.0):
     ]:
         primary.header[key] = value
     hdus = [primary, time, exposure]
-    if instrument == "NIRDA":
+    if images is not None:
+        hdus.extend(images)
+    elif instrument == "NIRDA":
         hdus.extend(nirda_hdus(nframes))
     else:
         hdus.extend(visda_hdus(nframes))
@@ -300,16 +390,35 @@ def test_level3_from_both_detectors(tmp_path):
 
 def test_nirda_spectra(tmp_path):
     nirda = level2("NIRDA", 0, 30, 6.3)
+    spectra = nirda.extract_spectra()
     path = tmp_path / "level3.fits"
     nirda.to_level3().writeto(path)
     level3 = Level3HDUList(pf.open(path), warn=False)
-    flux = level3["NIRDA_FLUX"].data
+    optimal = level3["NIRDA_FLUX"].data
+    flux = level3["NIRDA_FLUX_APER"].data
     trace = level3["NIRDA_TRACE"].data
-    assert flux.shape == (30, NIRDA_ROWS)
+    assert optimal.shape == flux.shape == (30, NIRDA_ROWS)
     header = level3["NIRDA_FLUX"].header
+    assert header["EXTRACT"] == "OPTIMAL"
+    assert header["NOISEA"] > 0
+    assert header["PROFILE"] == "SHRUNK"
+    assert np.isclose(header["SHRINKW"], spectra["shrink_weight"])
+    header = level3["NIRDA_FLUX_APER"].header
     assert header["APERTURE"] == "LOBES"
     assert header["LOBEDT"] == 2.7
     assert header["LOBEMARG"] == LOBE_MARGIN
+    # Every new column and card survives the round trip.
+    assert np.array_equal(optimal, spectra["flux"], equal_nan=True)
+    assert np.array_equal(flux, spectra["aperture_flux"], equal_nan=True)
+    for name, key in [
+        ("MASKED", "masked"),
+        ("BKGRESID", "background_residual"),
+        ("CONTAM", "guard"),
+    ]:
+        assert np.array_equal(trace[name], spectra[key], equal_nan=True)
+    assert np.isclose(
+        level3["NIRDA_FLUX"].header["CONTAM"], spectra["contamination"]
+    )
     # The lobe aperture narrows from 12.2 columns at 0.95 um to 8.4 at
     # 1.55 um, held at the band edges beyond.
     widths = trace["APWIDTH"]
@@ -345,6 +454,25 @@ def test_nirda_spectra(tmp_path):
     assert trace["FILLED"][PEAK_ROW] > 0.6
     assert np.isnan(flux[:, PEAK_ROW]).all()
     assert trace["FILLED"][0] == 0
+    # The optimal flux gives masked pixels zero weight, so the rows with
+    # masked pixels keep their flux; the masked peak leaves too little. The
+    # profile is a running median over 21 rows, which this strongly curved
+    # trace (0.05 column per row at the end) broadens by up to 1%.
+    assert np.allclose(
+        optimal[:, extracted].mean(axis=0),
+        row_flux_truth()[extracted],
+        rtol=1.5e-2,
+    )
+    rows = np.arange(NIRDA_ROWS)
+    band = extracted & (rows >= 8) & (rows < 36)
+    assert np.isclose(
+        optimal[:, band].sum(axis=1).mean(),
+        row_flux_truth()[band].sum(),
+        rtol=3e-3,
+    )
+    assert 0 < trace["MASKED"][20] < 0.6
+    assert trace["MASKED"][PEAK_ROW] > 0.6
+    assert np.isnan(optimal[:, PEAK_ROW]).all()
 
 
 def test_nirda_box_aperture():
@@ -356,16 +484,111 @@ def test_nirda_box_aperture():
     # the pixels between them.
     clean = (np.arange(NIRDA_ROWS) != PEAK_ROW) & (box["filled"] == 0)
     assert np.allclose(
-        lobes["flux"][:, clean].mean(axis=0),
-        box["flux"][:, clean].mean(axis=0),
+        lobes["aperture_flux"][:, clean].mean(axis=0),
+        box["aperture_flux"][:, clean].mean(axis=0),
         rtol=1e-3,
     )
+    # The aperture does not change the optimal flux.
+    assert np.array_equal(lobes["flux"], box["flux"], equal_nan=True)
     with pytest.raises(ValueError, match="lobe aperture"):
         nirda_spectra_hdus(box)
     with pytest.raises(ValueError, match="Unknown aperture"):
         nirda.extract_spectra("circle")
     # Without wavelengths every row gets the box width.
     assert np.all(lobe_widths(np.full(5, np.nan)) == BOX_WIDTH)
+
+
+def white_light(spectra, key):
+    """Sum of the rows between 0.9 and 1.6 um (8 to 35) per frame."""
+    return spectra[key][:, 8:36].sum(axis=1)
+
+
+def test_nirda_optimal_faint_star():
+    # Sky 5 times the star's flux in the aperture: the sky noise of the
+    # aperture's outer columns dominates its flux, and the optimal weights
+    # leave them out.
+    # The profile comes from the median of these frames; with fewer, its
+    # noise biases the optimal flux by a few 0.1%.
+    hdus = wide_nirda_hdus(120, star=1000.0, sky=500.0, gain=1.0)
+    spectra = level2("NIRDA", 0, 120, 6.3, images=hdus).extract_spectra()
+    sky_ratio = 500.0 * spectra["aperture_width"][8:36].mean() / 1000.0
+    assert 4 < sky_ratio < 6
+    optimal = white_light(spectra, "flux")
+    aperture = white_light(spectra, "aperture_flux")
+    assert optimal.std() < 0.8 * aperture.std()
+    assert abs(optimal.mean() / aperture.mean() - 1) < 0.005
+    truth = wide_star_flux(1000.0)[8:36].sum()
+    assert abs(optimal.mean() / truth - 1) < 0.005
+
+
+def test_nirda_optimal_bright_star():
+    # Without sky, the weights of a bright star approach a plain sum, so
+    # the optimal and aperture fluxes agree within the noise.
+    hdus = wide_nirda_hdus(30, star=1.0e5, sky=0.0, gain=1.0)
+    spectra = level2("NIRDA", 0, 30, 6.3, images=hdus).extract_spectra()
+    optimal = white_light(spectra, "flux")
+    aperture = white_light(spectra, "aperture_flux")
+    noise = aperture.std()
+    assert abs(optimal.mean() - aperture.mean()) < 3 * noise / np.sqrt(30)
+    assert 0.8 < optimal.std() / noise < 1.2
+    rows = slice(8, 36)
+    assert np.allclose(
+        spectra["flux"][:, rows], spectra["aperture_flux"][:, rows], rtol=0.01
+    )
+
+
+def test_frame_profiles():
+    # A bright star that jitters keeps its frame profiles; a steady star
+    # under a bright sky, whose frame profiles hold only noise, takes the
+    # profile of the median image.
+    weights = {}
+    for star, sky, jitter in ((1.0e5, 0.0, 0.3), (300.0, 500.0, 0.0)):
+        hdus = wide_nirda_hdus(40, star, sky=sky, gain=1.0, jitter=jitter)
+        image = hdus[0].data - hdus[3].data[:, :, None]
+        center = trace_center_truth() + WIDE_SHIFT
+        masked = np.zeros(image.shape[1:], bool)
+        noise = noise_model(image)
+        static = spatial_profile(np.median(image, axis=0), center, masked)
+        profiles, weight = frame_profiles(image, static, center, masked, noise)
+        assert profiles.shape == image.shape
+        assert np.allclose(profiles[:, 8:36].sum(axis=2), 1)
+        weights[star] = np.median(weight[8:36][static[8:36] > 0.05])
+    assert weights[1.0e5] > 0.9
+    assert weights[300.0] < 0.2
+    # With too few frames for their scatter, the median profile serves all.
+    profiles, weight = frame_profiles(image[:2], static, center, masked, noise)
+    assert np.all(weight == 0) and np.allclose(profiles, static[None])
+
+
+def test_nirda_contamination():
+    # A second trace 9 columns from the target, with 5% of its flux, raises
+    # the guard-band fraction by that much.
+    spectra = {}
+    for neighbor in (0.0, 0.05):
+        hdus = wide_nirda_hdus(20, star=1.0e4, neighbor=neighbor)
+        nirda = level2("NIRDA", 0, 20, 6.3, images=hdus)
+        spectra[neighbor] = nirda.extract_spectra()
+    clean, contaminated = spectra[0.0], spectra[0.05]
+    assert abs(clean["contamination"]) < 0.005
+    rise = contaminated["contamination"] - clean["contamination"]
+    assert abs(rise / 0.05 - 1) < 0.1
+    rows = slice(8, 36)
+    assert np.allclose(
+        contaminated["guard"][rows] - clean["guard"][rows], 0.05, atol=0.005
+    )
+
+
+def test_nirda_background_residual():
+    # Sky left in SCIENCE after BACKGROUND is measured beyond the guard
+    # band, and kept out of the spatial profile.
+    spectra = {}
+    for residual in (0.0, 3.0):
+        hdus = wide_nirda_hdus(20, star=1.0e4, residual=residual)
+        nirda = level2("NIRDA", 0, 20, 6.3, images=hdus)
+        spectra[residual] = nirda.extract_spectra()
+    assert np.allclose(spectra[3.0]["background_residual"], 3.0, atol=0.05)
+    assert np.allclose(spectra[0.0]["background_residual"], 0.0, atol=0.05)
+    assert np.allclose(spectra[3.0]["guard"], spectra[0.0]["guard"], atol=1e-3)
 
 
 def test_visda_flux(tmp_path):
@@ -529,19 +752,27 @@ def test_frame_quality():
     for name in ("SCIENCE", "BACKGROUND"):
         nirda[name].data[25] += 200.0
     nirda["SCIENCE"].data[28] = np.roll(nirda["SCIENCE"].data[28], 1, axis=1)
-    # VISDA: frame 3 has a high background.
+    # VISDA: frame 3 has a high background. The limit is about 77
+    # ct/s/pixel for this star (1e5 ct/s, 10 s frames).
     visda = level2("VISDA", 0, 20, 10.0)
     for name in ("SCIENCE", "BACKGROUND"):
-        visda[name].data[3] += 50.0
+        visda[name].data[3] += 200.0
     level3 = Level3HDUList.from_level2(nirda, visda)
 
     frames = level3["NIRDA_FRAMES"]
     expected = np.where(np.arange(30) < 20, SETTLING, 0)
     expected[25] |= HIGH_BACKGROUND
     expected[28] |= POINTING
-    assert list(frames.data["QUALITY"]) == list(expected)
+    # The synthetic trace has 2 bad pixels in 40 rows, so FILLED is set
+    # by FILLFRAC alone (`test_filled_quality`).
+    quality = frames.data["QUALITY"]
+    assert list(quality & ~FILLED) == list(expected)
     assert frames.header["QBIT4"] == "POINTING"
-    assert frames.header["MAXBKG"] == 40.0
+    assert frames.header["BKGERR"] == BACKGROUND_ERROR
+    assert frames.header["MAXBKG"] < 200
+    assert frames.header["QBIT16"] == "FILLED"
+    flagged = frames.header["FILLFRAC"] > frames.header["MAXFILL"]
+    assert np.all((quality & FILLED > 0) == flagged)
     assert abs(frames.data["COLUMN"][28] - frames.data["COLUMN"][27] - 1) < 0.1
 
     frames = level3["VISDA_FRAMES"]
@@ -561,6 +792,7 @@ def test_visda_quality():
         centroid_column=np.full(n_frames, 20.0),
         captured=np.full(n_frames, 0.99),
         edge=np.zeros(n_frames),
+        flux_u12=np.full(n_frames, 1e5),
     )
     # Frame 1 is 1.5 pixels off; frame 2 loses 5% of its flux; frame 3 has
     # 2% of its flux on the ROI edge; frame 4 has a NaN background.
@@ -568,7 +800,7 @@ def test_visda_quality():
     photometry["captured"][2] = 0.94
     photometry["edge"][3] = 0.02
     background = np.array([20.0, 20.0, 20.0, 20.0, np.nan, 20.0])
-    quality, cards = visda_quality(photometry, background)
+    quality, cards = visda_quality(photometry, background, 1.0)
     assert list(quality) == [
         0,
         POINTING,
@@ -578,6 +810,127 @@ def test_visda_quality():
         0,
     ]
     assert ("MINCAPT", MIN_CAPTURED) in [card[:2] for card in cards]
+
+
+def test_high_background_scales_with_the_noise():
+    # The same excess is flagged on a faint star and not on a bright one,
+    # whose own photon noise is larger.
+    background = np.full(100, 20.0)
+    background[50] += 200.0
+    area = np.pi * 12**2
+    faint, quiet, limit = high_background(background, area, 1e4, 1.0)
+    bright, _, bright_limit = high_background(background, area, 1e8, 1.0)
+    assert quiet == 20.0
+    assert faint[50] and faint.sum() == 1
+    assert not bright.any()
+    assert bright_limit > limit
+    expected = np.sqrt(1e4 + area * 20.0) / (BACKGROUND_ERROR * area)
+    assert np.isclose(limit, expected)
+
+
+def test_filled_quality():
+    # FILLFRAC is the mean filled fraction of the rows between 0.9 and
+    # 1.6 um; above MAX_FILL every frame is flagged FILLED.
+    nirda = level2("NIRDA", 0, 30, 6.3)
+    spectra = nirda.extract_spectra()
+    background = np.median(nirda["BACKGROUND"].data, axis=1)
+    band = (spectra["wavelength"] > 0.9) & (spectra["wavelength"] < 1.6)
+    quality, cards = nirda_quality(nirda, spectra, background)
+    cards = {card[0]: card[1] for card in cards}
+    assert np.isclose(cards["FILLFRAC"], np.nanmean(spectra["filled"][band]))
+    assert cards["MAXFILL"] == MAX_FILL
+    spectra["filled"] = np.where(band, 0.5 * MAX_FILL, 1.0)
+    quality, cards = nirda_quality(nirda, spectra, background)
+    assert not (quality & FILLED).any()
+    spectra["filled"] = np.where(band, 2 * MAX_FILL, 0.0)
+    quality, cards = nirda_quality(nirda, spectra, background)
+    assert np.all(quality & FILLED)
+    # Rows outside the band and rows without a profile do not count.
+    spectra["filled"][band.argmax()] = np.nan
+    assert np.isclose(filled_fraction(spectra), 2 * MAX_FILL)
+    spectra["filled"][:] = np.nan
+    assert filled_fraction(spectra) == 1.0
+
+
+def telegraph_file(n_frames, shifted):
+    """NIRDA Level 2 file whose trace is 2 columns off in the ``shifted``
+    frames, with a telegraph pixel off the trace that jumps by 50 ct/s
+    every 5 frames."""
+    nirda = level2("NIRDA", 0, n_frames, 6.3)
+    science = nirda["SCIENCE"].data
+    science[shifted] = np.roll(science[shifted], 2, axis=2)
+    science[(np.arange(n_frames) // 5) % 2 == 1, 5, 2] += 50.0
+    return nirda
+
+
+def test_telegraph_mask_ignores_pointing_excursion():
+    # 6.3 s frames: frames 0-19 are settling; frames 20-34 are 2 columns
+    # off, as a pointing excursion at the start of a file.
+    n_frames = 80
+    shifted = np.arange(n_frames)
+    shifted = (shifted >= 20) & (shifted < 35)
+    nirda = telegraph_file(n_frames, shifted)
+    image = (
+        nirda["SCIENCE"].data.astype(float)
+        - nirda["BACKGROUND"].data[:, :, None]
+    )
+    masked = quality_mask(nirda["QUALITY"].data)
+    steady = nirda.steady_frames(image, masked)
+    assert list(np.flatnonzero(steady)) == list(range(35, n_frames))
+    # Over all frames the moving trace looks like telegraph pixels; over
+    # the steady frames only the telegraph pixel is left.
+    assert noisy_pixels(image).sum() > 50
+    noisy = noisy_pixels(image, frames=steady)
+    assert list(zip(*np.nonzero(noisy))) == [(5, 2)]
+    # The extraction fills no more than without the excursion.
+    clean = level2("NIRDA", 0, n_frames, 6.3).extract_spectra()
+    spectra = nirda.extract_spectra()
+    assert np.allclose(
+        spectra["filled"], clean["filled"], atol=1e-3, equal_nan=True
+    )
+    assert np.isclose(
+        filled_fraction(spectra), filled_fraction(clean), atol=1e-3
+    )
+
+
+def test_steady_frames_fallback():
+    # 12 of the 20 frames after settling are off: the MIN_MASK_FRAMES
+    # consecutive pairs nearest the median pointing are used, settling or
+    # not.
+    n_frames = 40
+    shifted = np.arange(n_frames)
+    shifted = (shifted >= 20) & (shifted < 32)
+    nirda = telegraph_file(n_frames, shifted)
+    image = (
+        nirda["SCIENCE"].data.astype(float)
+        - nirda["BACKGROUND"].data[:, :, None]
+    )
+    steady = nirda.steady_frames(image, quality_mask(nirda["QUALITY"].data))
+    assert (steady[1:] & steady[:-1]).sum() >= MIN_MASK_FRAMES
+    assert not steady[shifted].any()
+    # Files with fewer frames use all of them.
+    short = level2("NIRDA", 0, 10, 6.3)
+    image = short["SCIENCE"].data - short["BACKGROUND"].data[:, :, None]
+    assert short.steady_frames(image, np.zeros(image.shape[1:], bool)).all()
+
+
+def test_frame_differences_skip_gaps():
+    # A scene that drifts slowly: consecutive frames differ by 1, frames
+    # 10 apart by 10. Leaving out frames must not difference across them.
+    image = np.arange(30, dtype=float)[:, None, None] * np.ones((1, 2, 2))
+    frames = np.ones(30, bool)
+    frames[10:20] = False
+    difference = frame_differences(image, frames)
+    assert difference.shape == (18, 2, 2)
+    assert np.all(difference == 1)
+    assert frame_differences(image).shape == (29, 2, 2)
+    noise = noise_model(image + 100.0, frames)
+    assert np.all(noise_model(image + 100.0) == noise)
+
+
+def test_mask_frames_follow_level3_quality():
+    assert MASK_SETTLING_MINUTES == SETTLING_MINUTES
+    assert MASK_MAX_OFFSET == MAX_OFFSET["NIRDA"]
 
 
 def test_dispersion_shift():

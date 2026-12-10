@@ -16,6 +16,8 @@ import pandas as pd
 from astropy.io import fits
 from astropy.time import Time
 
+from . import logger
+
 BITPIX_DICT = {
     8: (">u1", "Unsigned 8-bit integer, big-endian"),
     16: (">i2", "Signed 16-bit integer, big-endian"),
@@ -24,6 +26,13 @@ BITPIX_DICT = {
     -32: (">f4", "32-bit floating-point (float32), big-endian"),
     -64: (">f8", "64-bit floating-point (float64), big-endian"),
 }
+
+# NIRDA readout (pandora-short-term-scheduler `NirdaData`): every frame
+# clocks out the window plus buffer columns and rows that are not saved, at
+# a fixed time per pixel.
+NIRDA_PIXEL_TIME = 10 * u.microsecond
+NIRDA_BUFFER_COLUMNS = 12
+NIRDA_BUFFER_ROWS = 2
 
 # Ways to store floating-point CompImageHDUs in written files (the
 # `float_compression` setting). The first is the default.
@@ -429,12 +438,54 @@ def get_header(file, index=0):
     return hdr
 
 
+def get_nirda_frame_time(hdr0):
+    """Duration of one NIRDA frame.
+
+    ``FRMTIME`` is the frame time truncated to whole milliseconds: the
+    80 x 256 science window takes 237.36 ms per frame, not 237 ms, so
+    times summed from ``FRMTIME`` fall 3 s behind over a 33 min file. Each
+    frame clocks out the window plus `NIRDA_BUFFER_COLUMNS` columns per
+    row and `NIRDA_BUFFER_ROWS` rows at `NIRDA_PIXEL_TIME` per pixel (as in
+    pandora-short-term-scheduler), so the frame time is computed from
+    ``ROISIZEX`` and ``ROISIZEY``. ``FRMTIME`` is used when they are
+    missing or their frame time does not truncate to ``FRMTIME`` (another
+    readout).
+
+    Parameters
+    ----------
+    hdr0 : astropy.io.fits.Header
+        NIRDA primary header.
+
+    Returns
+    -------
+    astropy.units.Quantity
+        Frame time [s].
+    """
+    header_time = (hdr0["FRMTIME"] * u.millisecond).to(u.second)
+    if ("ROISIZEX" not in hdr0) or ("ROISIZEY" not in hdr0):
+        return header_time
+    pixels = (hdr0["ROISIZEX"] + NIRDA_BUFFER_COLUMNS) * (
+        hdr0["ROISIZEY"] + NIRDA_BUFFER_ROWS
+    )
+    frame_time = (pixels * NIRDA_PIXEL_TIME).to(u.second)
+    excess = (frame_time - header_time).to_value(u.millisecond)
+    if not 0 <= excess < 1:
+        logger.warning(
+            f"NIRDA frame time of the {hdr0['ROISIZEX']} x "
+            f"{hdr0['ROISIZEY']} window ({frame_time.to(u.millisecond)}) "
+            f"does not truncate to FRMTIME = {hdr0['FRMTIME']} ms; "
+            "using FRMTIME."
+        )
+        return header_time
+    return frame_time
+
+
 def get_read_time(hdr0):
     if not isinstance(hdr0, fits.Header):
         hdr0 = get_header(hdr0, 0)
     # InfImg
     if "FRMTIME" in hdr0:
-        return (u.millisecond * hdr0["FRMTIME"]).to(u.second)
+        return get_nirda_frame_time(hdr0)
     else:
         return (u.microsecond * hdr0["EXPTIME"]).to(u.second)
 
