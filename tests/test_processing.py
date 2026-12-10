@@ -69,6 +69,61 @@ def test_wavelength_solution_without_vectors():
         )
 
 
+def test_wavelength_solution_from_red_edge():
+    # A trace in column 40 whose red end reaches half its plateau at window
+    # row 25.3, over a sky of 50 ct/s; the WCS puts the target 1.5 rows off.
+    rows, columns = np.arange(256), np.arange(80)
+    spectrum = 100 / (1 + np.exp(-(rows - 25.3)))
+    trace = np.exp(-0.5 * ((columns - 40) / 2) ** 2)
+    image = 50 + spectrum[:, None] * trace[None, :]
+    anchor = fits.getheader(NIRDAReference.pixel_position_file)["REDEDGE"]
+    edge_posy = 959 + 25.3 - anchor
+
+    def hdulist(science, wcs_offset=1.5):
+        wcs_posy = edge_posy + wcs_offset
+        header = fits.Header(
+            [
+                ("ROISTRTX", 1737),
+                ("ROISTRTY", 959),
+                ("ROISIZEY", 256),
+                ("POSY", wcs_posy),
+            ]
+        )
+        vectors = fits.BinTableHDU.from_columns(
+            [
+                fits.Column("posx", "D", array=np.full(5, 1737 + 41.0)),
+                fits.Column("posy", "D", array=np.full(5, wcs_posy)),
+            ],
+            name="VECTORS",
+        )
+        science = fits.ImageHDU(np.repeat(science[None], 5, 0), name="SCIENCE")
+        return NIRDALevel1HDUList(
+            fits.HDUList([fits.PrimaryHDU(header=header), science, vectors]),
+            validate=False,
+        )
+
+    from_edge = hdulist(image)
+    from_edge._append_wavelength()
+    header = from_edge["WAVELENGTH_SOLUTION"].header
+    assert header["WAVSRC"] == "EDGE"
+    assert np.isclose(header["WAVPOSY"], edge_posy, atol=0.05)
+
+    # Without a trace the WCS prediction is used.
+    no_trace = hdulist(np.full((256, 80), 50.0))
+    no_trace._append_wavelength()
+    header = no_trace["WAVELENGTH_SOLUTION"].header
+    assert header["WAVSRC"] == "WCS"
+    assert header["WAVPOSY"] == edge_posy + 1.5
+
+    # An edge far from the WCS prediction (another star's trace) is not
+    # used.
+    far = hdulist(image, wcs_offset=10)
+    far._append_wavelength()
+    header = far["WAVELENGTH_SOLUTION"].header
+    assert header["WAVSRC"] == "WCS"
+    assert header["WAVPOSY"] == edge_posy + 10
+
+
 @pytest.mark.parametrize(
     "reference, column, magnitudes",
     [

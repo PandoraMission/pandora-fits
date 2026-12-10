@@ -16,6 +16,7 @@ Notable changes to `pandorafits`, newest version first. Every change that affect
 - NIRDA `SCIENCE` rates are corrected for the classical nonlinearity (pandoraref beta, 2.6e-6 /DN): about +1.7% at 1,000 ct/s and +0.17% at 100 ct/s. The new primary card `NLBETA` holds the beta applied; `difference_sample(linearize=False)` skips it.
 - NIRDA `SCIENCE` rates are divided by the pandoraref flat (Penguin 120 K, 0.8% pixel-to-pixel), before `BACKGROUND`. `_divide_flat` skips only zero flat pixels, not every column that holds one.
 - NIRDA `SCIENCE` values more than 7 sigma from their pixel's 7-frame running median (after removing `BACKGROUND`) are replaced by that median; the new primary card `NOUTLIER` counts them.
+- NIRDA `WAVELENGTH_SOLUTION` is anchored on the red filter edge of the median spectrum when it lies within 6 rows of the WCS prediction (typically 2-3 rows below it, so wavelengths move by about 2.5 rows); otherwise on the WCS. New cards `WAVSRC` (`EDGE` or `WCS`) and `WAVPOSY` (the target row used).
 - SOC report scores: `TARGCENT` replaced by `TCENT10`/`TCENT20`/`TCENT30`; `TARGCOMP` compares fractions; missing catalog values are written as -99 (magnitudes) or -1 (Teff, log g).
 
 ### Fixed

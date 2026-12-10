@@ -90,6 +90,94 @@ def get_nirda_acqd_ints(hdr0, nframes=None):
     return int(acqd_ints)
 
 
+# Detector rows of the science windows (which start at row 959) used to find
+# the target's red filter edge: the trace rows that set its column, the red
+# plateau, and the first row searched for the edge. The spectrum's red end is
+# at the low rows.
+TRACE_ROWS = (999, 1159)
+RED_PLATEAU_ROWS = (989, 1029)
+RED_EDGE_FIRST_ROW = 963
+
+
+def trace_column(image, prior, rows, min_fraction=0.4):
+    """Column of a spectral trace in a sky-subtracted median image.
+
+    The image is summed over ``rows`` and smoothed over 5 columns; of the
+    peaks above ``min_fraction`` of the highest, the one closest to
+    ``prior`` is taken. The result is the flux-weighted column within 6
+    columns of that peak.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        (rows, columns), with the sky of each row removed.
+    prior : float
+        Expected column of the trace.
+    rows : slice
+        Rows summed (in band, away from the filter edges).
+    min_fraction : float
+        Smallest peak considered, relative to the highest.
+
+    Returns
+    -------
+    float
+        Column, or NaN without a trace.
+    """
+    profile = np.convolve(
+        np.clip(image[rows].sum(axis=0), 0, None), np.ones(5) / 5, "same"
+    )
+    profile[:3] = 0
+    profile[-3:] = 0
+    if profile.max() <= 0:
+        return np.nan
+    peaks = [
+        column
+        for column in range(1, len(profile) - 1)
+        if profile[column] >= max(profile[column - 1], profile[column + 1])
+        and profile[column] >= min_fraction * profile.max()
+    ]
+    peak = min(peaks, key=lambda column: abs(column - prior))
+    columns = np.arange(max(peak - 6, 0), min(peak + 7, len(profile)))
+    weights = np.clip(image[rows][:, columns].sum(axis=0), 0, None)
+    if weights.sum() <= 0:
+        return float(peak)
+    return float((weights * columns).sum() / weights.sum())
+
+
+def red_edge_row(spectrum, plateau, first):
+    """Row where a spectrum reaches half its red plateau at the red end.
+
+    Rows increase toward the blue. The spectrum is smoothed over 3 rows;
+    the edge is the first row from ``first`` that reaches half the median of
+    the plateau, interpolated linearly with the row before it.
+
+    Parameters
+    ----------
+    spectrum : np.ndarray
+        Flux per row.
+    plateau : tuple of int
+        First and last (excluded) row of the red plateau.
+    first : int
+        First row searched; at least 1.
+
+    Returns
+    -------
+    float
+        Edge row, or NaN without an edge.
+    """
+    smooth = np.convolve(np.nan_to_num(spectrum), np.ones(3) / 3, "same")
+    level = np.median(smooth[plateau[0] : plateau[1]])
+    rows = np.arange(first, plateau[0])
+    above = np.flatnonzero(smooth[rows] >= 0.5 * level)
+    if level <= 0 or not len(above):
+        return np.nan
+    edge = rows[above[0]]
+    low, high = smooth[edge - 1], smooth[edge]
+    if high == low:
+        return float(edge)
+    return float(edge - 1 + (0.5 * level - low) / (high - low))
+
+
 def running_median(cube, frames):
     """Median of each pixel over ``frames`` consecutive frames.
 
@@ -635,6 +723,52 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
         )
         bkgaper = sky & (row_residual < 5 * sigma)
         return np.nanmedian(np.where(bkgaper, d, np.nan), axis=2)
+
+    def red_edge_posy(self):
+        """Target row implied by the red filter edge of the median spectrum.
+
+        The trace is found in the median SCIENCE image (sky removed per
+        row, QUALITY-flagged pixels ignored) near the WCS-predicted column,
+        and summed in an 8-column box. Its red half-maximum row, minus the
+        pandoraref red-edge offset (``REDEDGE`` of the pixel-position file,
+        the anchor of its wavelength fit), gives the target row.
+
+        Returns
+        -------
+        float
+            Detector row, or NaN without SCIENCE, a trace or an edge.
+        """
+        if "SCIENCE" not in self:
+            return np.nan
+        hdr = self[0].header
+        row0 = hdr["ROISTRTY"]
+        n_rows, n_columns = self["SCIENCE"].data.shape[1:]
+        plateau = (RED_PLATEAU_ROWS[0] - row0, RED_PLATEAU_ROWS[1] - row0)
+        first = RED_EDGE_FIRST_ROW - row0
+        if first < 1 or TRACE_ROWS[1] - row0 > n_rows:
+            return np.nan
+        anchor = fits.getheader(self.reference.pixel_position_file).get(
+            "REDEDGE"
+        )
+        if anchor is None:
+            return np.nan
+
+        median = np.median(self["SCIENCE"].data, axis=0).astype(float)
+        if "QUALITY" in self:
+            median[self["QUALITY"].data != 0] = np.nan
+        image = median - np.nanmedian(median, axis=1, keepdims=True)
+        image = np.nan_to_num(image)
+        prior = n_columns / 2
+        if "VECTORS" in self and "ROISTRTX" in hdr:
+            posx = np.nanmedian(self["VECTORS"].data["posx"])
+            prior = posx - hdr["ROISTRTX"]
+        rows = slice(TRACE_ROWS[0] - row0, TRACE_ROWS[1] - row0)
+        column = trace_column(image, prior, rows)
+        if not np.isfinite(column):
+            return np.nan
+        box = np.clip(4.5 - np.abs(np.arange(n_columns) - column), 0, 1)
+        edge = red_edge_row((image * box).sum(axis=1), plateau, first)
+        return row0 + edge - anchor
 
     def _replace_temporal_outliers(self, sigma=7.0, frames=7):
         """Replace single-pixel outliers in time (cosmic rays, telegraph

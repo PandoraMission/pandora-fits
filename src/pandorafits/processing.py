@@ -191,12 +191,40 @@ class ProcessingMixins:
             ),
         )
 
-    def _append_wavelength(self):
+    def _append_wavelength(self, max_edge_offset=6.0):
+        """Append WAVELENGTH_SOLUTION: wavelength per row from the target
+        row.
+
+        The target row comes from the red filter edge of the data (NIRDA,
+        `red_edge_posy`) when it is found within ``max_edge_offset`` rows of
+        the WCS prediction, otherwise from the WCS. On 439 files of 2026-08
+        and 09 the edge sat a median 1.8 to 2.9 rows below the WCS row,
+        depending on the target; 11% of files fell back (no edge, a
+        neighbor's trace, a faint target such as TRAPPIST-1, or a target far
+        from its usual row).
+        """
         logger.info("Appending wavelength")
         if "VECTORS" in self:
-            dy = self.row - np.nanmedian(self["VECTORS"].data["posy"])
+            wcs_posy = np.nanmedian(self["VECTORS"].data["posy"])
         else:
-            dy = self.row - self[0].header["POSY"]
+            wcs_posy = self[0].header["POSY"]
+        posy, source = np.nan, "EDGE"
+        if hasattr(self, "red_edge_posy"):
+            posy = self.red_edge_posy()
+        if np.abs(posy - wcs_posy) <= max_edge_offset:
+            logger.info(
+                f"Red filter edge puts the target {posy - wcs_posy:+.2f} "
+                "rows from the WCS prediction."
+            )
+        else:
+            if np.isfinite(posy):
+                logger.warning(
+                    f"Red filter edge {posy - wcs_posy:+.1f} rows from the "
+                    "WCS prediction (another trace, or a faint target); "
+                    "using the WCS."
+                )
+            posy, source = wcs_posy, "WCS"
+        dy = self.row - posy
         wav = self.reference.get_wavelength_from_position(dy)
         sens = self.reference.get_spectrum_normalization_per_pixel(dy)
         tab = Table(
@@ -205,6 +233,8 @@ class ProcessingMixins:
         )
         hdu = fits.convenience.table_to_hdu(tab)
         hdu.header["EXTNAME"] = "WAVELENGTH_SOLUTION"
+        hdu.header["WAVSRC"] = (source, "target row from red EDGE or WCS")
+        hdu.header["WAVPOSY"] = (posy, "[pix] target row, drow = 0")
         self.append(hdu)
 
     def _append_wcs(self):
