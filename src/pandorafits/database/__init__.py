@@ -1,6 +1,7 @@
 """Submodule for working with file database."""
 
 # Standard library
+import re
 from pathlib import Path
 
 from .. import DATA_DIR
@@ -24,6 +25,20 @@ BANFOLDERS = [
     "engineering_data",
     "staging",
 ]
+
+
+# pandorafits products: Level 1 to 3 (``..._l2.fits``) and Level E
+# (``..._eng.fits``) files, with or without a version in the name.
+PRODUCT_NAME = re.compile(r"_(l\d|eng)\.fits$")
+
+
+def is_product(filename):
+    """Whether a file is a pandorafits product, by its name.
+
+    Crawls for raw files (Level 0, astrometry) skip products, which may sit
+    next to the raw files in the data folders.
+    """
+    return PRODUCT_NAME.search(Path(filename).name) is not None
 
 
 def is_banned(filename):

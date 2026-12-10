@@ -1,3 +1,6 @@
+# Standard library
+import warnings
+
 # Third-party
 import astropy.units as u
 import matplotlib.pyplot as plt
@@ -237,6 +240,245 @@ def running_median(cube, frames):
         )
         result[:, row] = np.median(windows, axis=-1)
     return result
+
+
+# =============================================================================
+# Spectral extraction
+# =============================================================================
+# Box width [columns]: the width that holds both PSF lobes at 0.95 um (8
+# columns at 1.55 um), so jitter moves little flux across its edges. On
+# TOI-500b, band fluxes from an 8-column box scatter 2 to 3 times more.
+BOX_WIDTH = 12.0
+# Half width of the centroid window [columns].
+CENTROID_HALF_WIDTH = 6
+# Half width [columns] and smoothing [rows] of the spatial profile.
+PROFILE_HALF_WIDTH = 7
+PROFILE_SMOOTH_ROWS = 10
+# Rows whose filled pixels carry more of the box flux are not extracted.
+MAX_FILLED_FRACTION = 0.6
+# Telegraph pixels: scatter over expected noise.
+NOISY_PIXEL_THRESHOLD = 5.0
+# Wavelengths [um] of the rows used to fit the trace.
+TRACE_BAND = (0.9, 1.6)
+
+
+def grow_mask(mask):
+    """`mask` with the four neighbors of each masked pixel."""
+    grown = mask.copy()
+    grown[1:] |= mask[:-1]
+    grown[:-1] |= mask[1:]
+    grown[:, 1:] |= mask[:, :-1]
+    grown[:, :-1] |= mask[:, 1:]
+    return grown
+
+
+def noisy_pixels(image, threshold=NOISY_PIXEL_THRESHOLD):
+    """Pixels whose frame-to-frame scatter is far above the noise expected at
+    their level (telegraph pixels).
+
+    The expected noise is sqrt(a + b level), fitted to the robust scatter of
+    the pixels below 3,000 ct/s. Telegraph pixels jump between levels for
+    many frames, so the temporal outlier clip misses them; their standard
+    deviation is many times the expected noise, while their median absolute
+    deviation is not. Pixels at the trace edges, whose flux follows the
+    pointing jitter, reach about twice the expected noise.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        (frames, rows, columns), at least 3 frames.
+    threshold : float
+        Smallest flagged ratio of scatter to expected noise.
+
+    Returns
+    -------
+    np.ndarray of bool
+        (rows, columns).
+    """
+    difference = np.diff(image, axis=0)
+    scatter = np.std(difference, axis=0) / np.sqrt(2)
+    robust = (
+        1.4826
+        * np.median(np.abs(difference - np.median(difference, axis=0)), axis=0)
+        / np.sqrt(2)
+    )
+    level = np.clip(np.median(image, axis=0), 0, None)
+    fit = level < 3000
+    design = np.column_stack([np.ones(fit.sum()), level[fit]])
+    coefficients, *_ = np.linalg.lstsq(design, robust[fit] ** 2, rcond=None)
+    expected = np.sqrt(
+        np.clip(coefficients[0] + coefficients[1] * level, 1e-6, None)
+    )
+    return scatter > threshold * expected
+
+
+def trace_center(
+    image, approximate, band, half_width=CENTROID_HALF_WIDTH, order=2
+):
+    """Trace column per row: a polynomial fit to the flux-weighted centroids
+    near ``approximate``.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        Background-subtracted median image (rows, columns), zero at masked
+        pixels.
+    approximate : float
+        Approximate trace column.
+    band : np.ndarray of bool
+        Rows with enough flux to fit.
+    half_width : int
+        Half width of the centroid window [columns].
+    order : int
+        Polynomial order in row.
+
+    Returns
+    -------
+    np.ndarray
+        Center per row, extrapolated linearly outside the fitted rows; a
+        straight trace at ``approximate`` with fewer than 10 usable rows.
+    """
+    rows = np.arange(image.shape[0])
+    columns = np.arange(image.shape[1])
+    window = np.abs(columns - approximate) <= half_width
+    weights = np.clip(image, 0, None) * window[None]
+    flux = weights.sum(axis=1)
+    fitted = band & (flux > 0)
+    if fitted.sum() < 10:
+        return np.full(len(rows), float(approximate))
+    centroid = (weights * columns).sum(axis=1)[fitted] / flux[fitted]
+    coefficients = np.polyfit(
+        rows[fitted], centroid, order, w=np.sqrt(flux[fitted])
+    )
+    clipped = np.clip(rows, rows[fitted].min(), rows[fitted].max())
+    slope = np.polyval(np.polyder(coefficients), clipped)
+    return np.polyval(coefficients, clipped) + slope * (rows - clipped)
+
+
+def box_weights(center, width, n_columns):
+    """Box aperture ``width`` columns wide around ``center`` (per row), with
+    fractional edge pixels.
+
+    Returns
+    -------
+    np.ndarray
+        (rows, columns), between 0 and 1.
+    """
+    columns = np.arange(n_columns)
+    return np.clip(
+        width / 2 + 0.5 - np.abs(columns[None, :] - center[:, None]), 0, 1
+    )
+
+
+def spatial_profile(
+    image,
+    center,
+    masked,
+    half_width=PROFILE_HALF_WIDTH,
+    smooth_rows=PROFILE_SMOOTH_ROWS,
+):
+    """Cross-dispersion profile per row, with unit sum.
+
+    Each row's flux within ``half_width`` columns of the center (masked
+    pixels left out) is normalized to unit sum, then replaced by its running
+    median over 2 ``smooth_rows`` + 1 rows, so masked pixels take the
+    profile of the neighboring rows.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        Background-subtracted median image (rows, columns).
+    center : np.ndarray
+        Trace column per row.
+    masked : np.ndarray of bool
+        (rows, columns).
+
+    Returns
+    -------
+    np.ndarray
+        (rows, columns), zero outside the window.
+    """
+    columns = np.arange(image.shape[1])
+    region = np.abs(columns[None, :] - center[:, None]) <= half_width
+    flux = np.where(region & ~masked, np.clip(image, 0, None), np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        shape = flux / np.nansum(flux, axis=1, keepdims=True)
+        padded = np.pad(
+            shape,
+            ((smooth_rows, smooth_rows), (0, 0)),
+            constant_values=np.nan,
+        )
+        windows = np.lib.stride_tricks.sliding_window_view(
+            padded, 2 * smooth_rows + 1, axis=0
+        )
+        profile = np.nanmedian(windows, axis=-1)
+    profile = np.where(region, np.nan_to_num(profile), 0.0)
+    total = profile.sum(axis=1, keepdims=True)
+    return np.where(total > 0, profile / np.where(total > 0, total, 1), 0.0)
+
+
+def fill_masked(image, masked, profile, max_gap=3):
+    """Fill masked pixels in every frame.
+
+    Each masked pixel is interpolated linearly, in its frame and column,
+    between the nearest unmasked rows above and below, with at most
+    ``max_gap`` masked rows between them. Neighboring rows see the same
+    trace, so the filled values follow its jitter from frame to frame.
+    Other masked pixels are filled with the row's amplitude times
+    ``profile``.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        (frames, rows, columns).
+    masked : np.ndarray of bool
+        Pixels to fill (rows, columns).
+    profile : np.ndarray
+        Spatial profile (rows, columns) with unit sum per row.
+    max_gap : int
+        Longest run of masked rows interpolated across.
+
+    Returns
+    -------
+    np.ndarray
+        Filled copy of ``image``.
+    """
+    filled = image.copy()
+    n_rows = image.shape[1]
+    remaining = masked.copy()
+    for row, column in zip(*np.nonzero(masked)):
+        below = row - 1
+        while below >= 0 and masked[below, column] and row - below <= max_gap:
+            below -= 1
+        above = row + 1
+        while (
+            above < n_rows and masked[above, column] and above - row <= max_gap
+        ):
+            above += 1
+        if (
+            below < 0
+            or above >= n_rows
+            or masked[below, column]
+            or masked[above, column]
+        ):
+            continue
+        fraction = (row - below) / (above - below)
+        filled[:, row, column] = (
+            image[:, below, column] * (1 - fraction)
+            + image[:, above, column] * fraction
+        )
+        remaining[row, column] = False
+    if remaining.any():
+        use = (profile > 0) & ~masked
+        unmasked = np.where(use, profile, 0).sum(axis=1)
+        amplitude = np.where(use[None], image, 0).sum(axis=2) / np.where(
+            unmasked > 0, unmasked, np.nan
+        )
+        filled = np.where(
+            remaining[None], amplitude[:, :, None] * profile[None], filled
+        )
+    return filled
 
 
 def get_nirda_ramp_times(hdr):
@@ -749,6 +991,15 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
         bkgaper = sky & (row_residual < 5 * sigma)
         return np.nanmedian(np.where(bkgaper, d, np.nan), axis=2)
 
+    def _trace_prior(self):
+        """Expected trace column in the subarray: the median target column
+        of VECTORS, or the middle column."""
+        hdr = self[0].header
+        if "VECTORS" in self and "ROISTRTX" in hdr:
+            posx = np.nanmedian(self["VECTORS"].data["posx"])
+            return posx - hdr["ROISTRTX"]
+        return self["SCIENCE"].data.shape[2] / 2
+
     def red_edge_posy(self):
         """Target row implied by the red filter edge of the median spectrum.
 
@@ -783,12 +1034,8 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
             median[self["QUALITY"].data != 0] = np.nan
         image = median - np.nanmedian(median, axis=1, keepdims=True)
         image = np.nan_to_num(image)
-        prior = n_columns / 2
-        if "VECTORS" in self and "ROISTRTX" in hdr:
-            posx = np.nanmedian(self["VECTORS"].data["posx"])
-            prior = posx - hdr["ROISTRTX"]
         rows = slice(TRACE_ROWS[0] - row0, TRACE_ROWS[1] - row0)
-        column = trace_column(image, prior, rows)
+        column = trace_column(image, self._trace_prior(), rows)
         if not np.isfinite(column):
             return np.nan
         box = np.clip(4.5 - np.abs(np.arange(n_columns) - column), 0, 1)
@@ -856,3 +1103,81 @@ class NIRDALevel1HDUList(NIRDALevel0HDUList):
 class NIRDALevel2HDUList(NIRDALevel1HDUList):
     filename = FORMATSDIR + "nirda/level2_nirda.xlsx"
     level = 2
+
+    def extract_spectra(self, box_width=BOX_WIDTH):
+        """Box spectrum of the target in every frame.
+
+        SCIENCE minus BACKGROUND is summed over a box ``box_width`` columns
+        wide, with fractional edges, centered on the trace in each row. The
+        trace is a quadratic fit to the flux-weighted centroids of the
+        median image (`trace_center`) over the rows between 0.9 and 1.6 um
+        with at least a fifth of their median flux, near the column found
+        by `trace_column`. Masked pixels (QUALITY-flagged pixels and their
+        four neighbors, and telegraph pixels, `noisy_pixels`) are filled
+        from the rows above and below, or from the spatial profile
+        (`fill_masked`). Rows where filled pixels carry more than
+        ``MAX_FILLED_FRACTION`` of the box flux are NaN.
+
+        Parameters
+        ----------
+        box_width : float
+            Box width [columns].
+
+        Returns
+        -------
+        dict
+            ``flux`` (frames, rows) [ct/s]; per row, ``row`` (detector
+            row), ``wavelength`` [um] (WAVELENGTH_SOLUTION), ``column``
+            (trace center, detector column) and ``filled`` (fraction of the
+            box flux in filled pixels).
+        """
+        hdr = self[0].header
+        image = (
+            self["SCIENCE"].data.astype(float)
+            - self["BACKGROUND"].data[:, :, None]
+        )
+        n_rows, n_columns = image.shape[1:]
+        masked = np.zeros((n_rows, n_columns), bool)
+        if "QUALITY" in self:
+            masked = grow_mask(self["QUALITY"].data != 0)
+        if len(image) >= 3:
+            masked |= noisy_pixels(image)
+        median = np.median(image, axis=0)
+        unmasked = np.where(masked, 0, median)
+
+        wavelength = self["WAVELENGTH_SOLUTION"].data["wavelength"]
+        band = (wavelength > TRACE_BAND[0]) & (wavelength < TRACE_BAND[1])
+        approximate = self._trace_prior()
+        if band.any():
+            column = trace_column(unmasked, approximate, band)
+            if np.isfinite(column):
+                approximate = column
+        rough = box_weights(np.full(n_rows, approximate), box_width, n_columns)
+        rough_spectrum = (unmasked * rough).sum(axis=1)
+        if band.any():
+            band &= rough_spectrum > 0.2 * np.median(rough_spectrum[band])
+        # Masked pixels would pull the centroids of their rows aside.
+        window = (
+            np.abs(np.arange(n_columns) - approximate) <= CENTROID_HALF_WIDTH
+        )
+        band &= ~masked[:, window].any(axis=1)
+        center = trace_center(unmasked, approximate, band)
+
+        profile = spatial_profile(median, center, masked)
+        weights = box_weights(center, box_width, n_columns)
+        filled = fill_masked(image, masked & (profile > 0), profile)
+        in_box = (weights * profile).sum(axis=1)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            fraction = (weights * profile * masked).sum(axis=1) / in_box
+        # NaN fractions (rows without a profile) compare False.
+        valid = fraction <= MAX_FILLED_FRACTION
+        flux = np.where(
+            valid[None], (filled * weights[None]).sum(axis=2), np.nan
+        )
+        return dict(
+            flux=flux,
+            row=hdr["ROISTRTY"] + np.arange(n_rows),
+            wavelength=np.asarray(wavelength, float),
+            column=hdr["ROISTRTX"] + center,
+            filled=fraction,
+        )

@@ -15,7 +15,7 @@ from astropy.time import Time
 
 from .. import logger  # noqa
 from .. import LEVEL0_DIR, LEVEL1_DIR, LEVEL2_DIR, LEVEL3_DIR  # noqa
-from . import is_banned
+from . import is_banned, is_product
 
 
 def _process_time(time):
@@ -179,7 +179,7 @@ class DataBaseMixins:
 
     def check_filename_needs_processing(self, filename):
         fname = Path(filename).name
-        if is_banned(filename):
+        if is_banned(filename) or is_product(filename):
             # Automatically skip
             return False
         self.cur.execute(

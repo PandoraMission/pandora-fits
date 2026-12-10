@@ -14,7 +14,11 @@ from pandorafits.database import DPC_KEYS
 from pandorafits.database import level3 as level3_module
 from pandorafits.database.level3 import Level3DataBase
 from pandorafits.level3 import Level3HDUList
-from pandorafits.nirda import NIRDALevel1HDUList, NIRDALevel2HDUList
+from pandorafits.nirda import (
+    BOX_WIDTH,
+    NIRDALevel1HDUList,
+    NIRDALevel2HDUList,
+)
 from pandorafits.visda import VISDALevel2HDUList
 
 JD0 = 2461300.0
@@ -23,10 +27,70 @@ VERSION = __version__.replace(".", "-")
 
 LEVEL2_CLASSES = {"NIRDA": NIRDALevel2HDUList, "VISDA": VISDALevel2HDUList}
 
+# Synthetic NIRDA subarray: a curved Gaussian trace with a known flux per
+# row and a row background that changes from frame to frame. A bad pixel
+# on the trace wing is filled; one on the trace peak leaves too little of
+# its row unfilled, so that row is NaN.
+NIRDA_ROWS, NIRDA_COLUMNS = 40, 20
+ROW0, COLUMN0 = 959, 1737
+TRACE_SIGMA = 1.2
+BAD_PIXELS = [(20, 12), (30, 10)]
+PEAK_ROW = 30
+
+
+def trace_center_truth():
+    rows = np.arange(NIRDA_ROWS)
+    return 9.6 + 0.02 * (rows - 20) + 0.001 * (rows - 20) ** 2
+
+
+def row_flux_truth():
+    return 1000.0 * (1 + np.arange(NIRDA_ROWS) / NIRDA_ROWS)
+
+
+def nirda_hdus(nframes, seed=0):
+    """SCIENCE, QUALITY, WAVELENGTH_SOLUTION and BACKGROUND extensions."""
+    rng = np.random.default_rng(seed)
+    columns = np.arange(NIRDA_COLUMNS)
+    offset = columns[None, :] - trace_center_truth()[:, None]
+    profile = np.exp(-0.5 * (offset / TRACE_SIGMA) ** 2)
+    profile /= profile.sum(axis=1, keepdims=True)
+    background = 5.0 + rng.normal(0, 0.5, (nframes, NIRDA_ROWS))
+    science = (
+        row_flux_truth()[None, :, None] * profile[None]
+        + background[:, :, None]
+        + rng.normal(0, 0.3, (nframes, NIRDA_ROWS, NIRDA_COLUMNS))
+    )
+    quality = np.zeros((NIRDA_ROWS, NIRDA_COLUMNS), np.int16)
+    for row, column in BAD_PIXELS:
+        science[:, row, column] = 0.0
+        quality[row, column] = 1
+    wavelength = fits.BinTableHDU.from_columns(
+        [
+            fits.Column(
+                name="row",
+                format="D",
+                array=ROW0 + np.arange(NIRDA_ROWS, dtype=float),
+            ),
+            fits.Column(
+                name="wavelength",
+                format="D",
+                array=np.linspace(1.8, 0.8, NIRDA_ROWS),
+            ),
+        ],
+        name="WAVELENGTH_SOLUTION",
+    )
+    return [
+        fits.ImageHDU(science, name="SCIENCE"),
+        fits.ImageHDU(quality, name="QUALITY"),
+        wavelength,
+        fits.ImageHDU(background, name="BACKGROUND"),
+    ]
+
 
 def level2(instrument, start, nframes, exptime, targ_id="A", ra=100.0):
     """A small Level 2 file: frames of `exptime` seconds from `start`
-    seconds after JD0, timed at mid-exposure."""
+    seconds after JD0, timed at mid-exposure. NIRDA files have the
+    synthetic trace of `nirda_hdus`."""
     middle = JD0 + (start + exptime * (np.arange(nframes) + 0.5)) / DAY
     time = fits.ImageHDU(middle, name="TIME")
     time.header["TIMEPIXR"] = 0.5
@@ -44,11 +108,14 @@ def level2(instrument, start, nframes, exptime, targ_id="A", ra=100.0):
         ("DEC", -5.0),
         ("ROLL", 10.0),
         ("J_M", 8.0),
+        ("ROISTRTY", ROW0),
+        ("ROISTRTX", COLUMN0),
     ]:
         primary.header[key] = value
-    return LEVEL2_CLASSES[instrument](
-        fits.HDUList([primary, time, exposure]), validate=False
-    )
+    hdus = [primary, time, exposure]
+    if instrument == "NIRDA":
+        hdus.extend(nirda_hdus(nframes))
+    return LEVEL2_CLASSES[instrument](fits.HDUList(hdus), validate=False)
 
 
 def test_level3_from_both_detectors(tmp_path):
@@ -79,6 +146,42 @@ def test_level3_from_both_detectors(tmp_path):
     end = Time(JD0 + 200 / DAY, format="jd")
     assert abs(Time(header["DATE-BEG"]) - begin).sec < 1e-3
     assert abs(Time(header["DATE-END"]) - end).sec < 1e-3
+
+
+def test_nirda_spectra(tmp_path):
+    nirda = level2("NIRDA", 0, 30, 6.3)
+    path = tmp_path / "level3.fits"
+    nirda.to_level3().writeto(path)
+    level3 = Level3HDUList(pf.open(path), warn=False)
+    flux = level3["NIRDA_FLUX"].data
+    trace = level3["NIRDA_TRACE"].data
+    assert flux.shape == (30, NIRDA_ROWS)
+    assert level3["NIRDA_FLUX"].header["BOXWIDTH"] == BOX_WIDTH
+    assert np.array_equal(trace["ROW"], ROW0 + np.arange(NIRDA_ROWS))
+    assert np.allclose(trace["WAVELENGTH"], np.linspace(1.8, 0.8, NIRDA_ROWS))
+    # The trace is fitted on the rows between 0.9 and 1.6 um (8 to 35)
+    # without masked pixels near it.
+    fitted = slice(8, 36)
+    assert np.allclose(
+        trace["COLUMN"][fitted],
+        COLUMN0 + trace_center_truth()[fitted],
+        atol=0.005,
+    )
+    # The box holds all of a trace with sigma 1.2. Bad pixels and their
+    # four neighbors are filled from the rows around them.
+    extracted = np.arange(NIRDA_ROWS) != PEAK_ROW
+    assert np.allclose(
+        flux[:, extracted].mean(axis=0),
+        row_flux_truth()[extracted],
+        rtol=3e-3,
+    )
+    assert np.allclose(
+        flux[:, extracted], row_flux_truth()[extracted], rtol=1e-2
+    )
+    assert 0.1 < trace["FILLED"][20] < 0.6
+    assert trace["FILLED"][PEAK_ROW] > 0.6
+    assert np.isnan(flux[:, PEAK_ROW]).all()
+    assert trace["FILLED"][0] == 0
 
 
 def test_incomplete_observation(tmp_path):

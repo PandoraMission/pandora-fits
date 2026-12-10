@@ -7,8 +7,8 @@ import pytest
 from astropy.io import fits
 
 # First-party/Local
-from pandorafits.database import is_banned
-from pandorafits.database.level0 import get_entry
+from pandorafits.database import is_banned, is_product
+from pandorafits.database.level0 import Level0DataBase, get_entry
 from pandorafits.utils import split_path, unique_by_name
 
 
@@ -90,3 +90,29 @@ def test_banned_files_and_folders(tmp_path, monkeypatch):
     assert not is_banned(data / "2026-07-01" / good)
     # Outside the data directory every folder is checked.
     assert is_banned(tmp_path / "staging" / good)
+
+
+def test_products_are_not_raw_files(tmp_path, monkeypatch):
+    raw = [
+        "2026-09-07__16-54-18_InfImg_K2-141b_d0080x0256x0560_b1_e01_i280"
+        "_g02_d16_r04.fits",
+        "2026-09-07__16-54-27_VisSci_K2-141b_d050_n009_f08801"
+        "_e000200000us.fits",
+    ]
+    products = [
+        # Level 1 to 3 and Level E, with and without a version.
+        raw[0].replace(".fits", "_v0-10-0_l1.fits"),
+        raw[1].replace(".fits", "_l2.fits"),
+        "2026-09-07__16-54-27_K2-141b_v0-10-0_l3.fits",
+        raw[0].replace(".fits", "_v0-9-7_eng.fits"),
+    ]
+    assert not any(is_product(name) for name in raw)
+    assert all(is_product(name) for name in products)
+
+    # The Level 0 crawl skips products saved next to the raw files.
+    monkeypatch.setattr(Level0DataBase, "db_path", str(tmp_path / "l0.db"))
+    with Level0DataBase() as db:
+        folder = tmp_path / "reduced"
+        assert db.check_filename_needs_processing(str(folder / raw[0]))
+        for name in products:
+            assert not db.check_filename_needs_processing(str(folder / name))
