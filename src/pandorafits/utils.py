@@ -24,6 +24,51 @@ BITPIX_DICT = {
     -64: (">f8", "64-bit floating-point (float64), big-endian"),
 }
 
+# Ways to store floating-point CompImageHDUs in written files (the
+# `float_compression` setting). The first is the default.
+FLOAT_COMPRESSIONS = ("float32", "float64", "quantized")
+
+
+def compressed_float_image(hdu, float_compression):
+    """Copy of a floating-point `CompImageHDU`, stored as chosen.
+
+    Parameters
+    ----------
+    hdu : astropy.io.fits.CompImageHDU
+        Floating-point image to store.
+    float_compression : str
+        "float32": rounded to float32 (about 1 part in 10 million), then
+        compressed losslessly. "float64": compressed losslessly. Both use
+        GZIP_2 without quantization and one tile per 2D image.
+        "quantized": astropy's default, RICE with values rounded to 1/16
+        of each tile's noise (lossy).
+
+    Returns
+    -------
+    astropy.io.fits.CompImageHDU
+        The image with the chosen data type and compression.
+    """
+    if float_compression not in FLOAT_COMPRESSIONS:
+        raise ValueError(
+            f"`float_compression` must be one of {FLOAT_COMPRESSIONS}, "
+            f"not {float_compression!r}."
+        )
+    data = hdu.data
+    header = hdu.header.copy()
+    if float_compression == "quantized":
+        return fits.CompImageHDU(data, header=header, name=hdu.name)
+    if float_compression == "float32":
+        data = data.astype(np.float32)
+    tile_shape = (1,) * max(data.ndim - 2, 0) + data.shape[-2:]
+    return fits.CompImageHDU(
+        data,
+        header=header,
+        name=hdu.name,
+        compression_type="GZIP_2",
+        quantize_level=0.0,
+        tile_shape=tile_shape,
+    )
+
 
 # def strip_obs_count(targ_id):
 #     """The SOC want to include a zeropadded integer at the end of all target names.

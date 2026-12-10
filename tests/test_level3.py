@@ -570,7 +570,7 @@ def test_dispersion_shift():
 def test_visda_stamp(tmp_path):
     visda = level2("VISDA", 0, 20, 10.0)
     path = tmp_path / "level3.fits"
-    visda.to_level3().writeto(path)
+    visda.to_level3().writeto(path, float_compression="float64")
     level3 = Level3HDUList(pf.open(path), warn=False)
     stamp = level3["VISDA_STAMP"]
     # 33 x 33 pixels about the pixel nearest the star (24, 26).
@@ -580,13 +580,47 @@ def test_visda_stamp(tmp_path):
     assert stamp.header["STMPCOL"] == COLUMN0 + column0
     cube = visda["SCIENCE"].data - visda["BACKGROUND"].data[:, None, None]
     expected = cube[:, row0 : row0 + 33, column0 : column0 + 33]
-    # Compressed losslessly.
     assert np.array_equal(stamp.data, expected)
     quality = level3["VISDA_STAMP_QUALITY"].data
     flagged = {
         (row - row0, column - column0) for row, column in (NEAR_HOT, FAR_HOT)
     }
     assert set(zip(*np.nonzero(quality))) == flagged
+
+
+def test_float_compression(tmp_path, monkeypatch):
+    level3 = level2("VISDA", 0, 5, 10.0).to_level3()
+    stamp = level3["VISDA_STAMP"].data
+    quality = level3["VISDA_STAMP_QUALITY"].data
+
+    def written(name, **kwargs):
+        path = tmp_path / f"{name}.fits"
+        level3.writeto(path, **kwargs)
+        return Level3HDUList(pf.open(path), warn=False)
+
+    # Without the config setting, float32 stored losslessly.
+    settings = pf.config["SETTINGS"]
+    monkeypatch.delitem(settings, "float_compression", raising=False)
+    default = written("default")
+    assert default["VISDA_STAMP"].data.dtype == np.float32
+    assert np.array_equal(
+        default["VISDA_STAMP"].data, stamp.astype(np.float32), equal_nan=True
+    )
+    # Integer images are kept as they are.
+    assert np.array_equal(default["VISDA_STAMP_QUALITY"].data, quality)
+    # The config setting, and the argument over it.
+    monkeypatch.setitem(settings, "float_compression", "float64")
+    data = written("config")["VISDA_STAMP"].data
+    assert data.dtype == np.float64
+    assert np.array_equal(data, stamp, equal_nan=True)
+    data = written("quantized", float_compression="quantized")[
+        "VISDA_STAMP"
+    ].data
+    # Lossy, by a small fraction of the peak.
+    error = np.nanmax(np.abs(data - stamp))
+    assert 0 < error < 0.01 * np.nanmax(stamp)
+    with pytest.raises(ValueError, match="float_compression"):
+        level3.writeto(tmp_path / "bad.fits", float_compression="float16")
 
 
 def test_visda_flux_without_scene_aperture():

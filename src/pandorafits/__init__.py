@@ -105,6 +105,7 @@ def reset_config():
         "level3_dir": str(user_root / "level3"),
         "preview_dir": str(user_root / "preview"),
         "crsoftver": "v3.06",
+        "float_compression": "float32",
     }
     with builtins.open(CONFIGPATH, "w") as configfile:
         config.write(configfile)

@@ -18,12 +18,13 @@ from astropy.io import fits
 from astropy.time import Time
 from astropy.wcs import WCS
 
-from . import logger, ps
+from . import config, logger, ps
 from .inspect import inspect_file
 from .processing import ProcessingMixins
 from .utils import (
     BITPIX_DICT,
     circular_mean_deg,
+    compressed_float_image,
     convert_time,
     generate_random_bintable_values,
     generate_random_table_values,
@@ -208,6 +209,13 @@ class PandoraHDUList(fits.HDUList, ProcessingMixins):
                     if hdr[key] != expected_header[key]:
                         if isinstance(expected_header[key], bool):
                             continue
+                        # Floating-point images may be stored as float32
+                        # or float64 (`float_compression`).
+                        if key == "BITPIX" and {
+                            hdr[key],
+                            expected_header[key],
+                        } <= {-32, -64}:
+                            continue
                         raise FITSValueException(
                             f"[EXT {hdr['EXTNAME']}] {key} expected to have value of {expected_header[key]}, but has value {hdr[key]}."
                         )
@@ -386,13 +394,23 @@ class PandoraHDUList(fits.HDUList, ProcessingMixins):
         output_verify="exception",
         overwrite=False,
         checksum=True,
+        float_compression=None,
     ):
         """Write the file, with fresh ``CHECKSUM``/``DATASUM`` cards.
 
         ``NEXTEND`` (if present) is set to the number of extensions. Headers
         copied from earlier levels carry checksums that no longer match, so
         with ``checksum=False`` those cards are removed instead of written.
+
+        Floating-point compressed images are stored as `float_compression`
+        sets ("float32", "float64" or "quantized", see
+        `utils.compressed_float_image`); by default as the
+        ``float_compression`` config setting, "float32" if unset.
         """
+        if float_compression is None:
+            float_compression = config["SETTINGS"].get(
+                "float_compression", "float32"
+            )
         if "NEXTEND" in self[0].header:
             self[0].header["NEXTEND"] = len(self) - 1
         if not checksum:
@@ -401,7 +419,17 @@ class PandoraHDUList(fits.HDUList, ProcessingMixins):
                     hdu.header.remove(
                         keyword, ignore_missing=True, remove_all=True
                     )
-        fits.HDUList(self).writeto(
+        hdus = [
+            (
+                compressed_float_image(hdu, float_compression)
+                if isinstance(hdu, fits.CompImageHDU)
+                and hdu.data is not None
+                and hdu.data.dtype.kind == "f"
+                else hdu
+            )
+            for hdu in self
+        ]
+        fits.HDUList(hdus).writeto(
             fileobj=fileobj,
             output_verify=output_verify,
             overwrite=overwrite,

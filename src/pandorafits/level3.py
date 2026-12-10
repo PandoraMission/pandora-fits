@@ -308,17 +308,10 @@ def visda_stamp_hdus(hdulist, photometry):
     """VISDA_STAMP (SCIENCE minus BACKGROUND per frame, 33 x 33 pixels
     about the circle center of VISDA_FLUX) and VISDA_STAMP_QUALITY (its
     QUALITY), for pixel-level decorrelation
-    (`VISDALevel2HDUList.target_stamp`). Both are compressed losslessly."""
+    (`VISDALevel2HDUList.target_stamp`). The stamp is stored as the
+    `float_compression` setting chooses when written."""
     cut = hdulist.target_stamp(photometry["row"], photometry["column"])
-    # Floats compress losslessly only with GZIP and no quantization; one
-    # tile per frame.
-    stamp = fits.CompImageHDU(
-        cut["stamp"],
-        name="VISDA_STAMP",
-        compression_type="GZIP_2",
-        quantize_level=0.0,
-        tile_shape=(1, *cut["stamp"].shape[1:]),
-    )
+    stamp = fits.CompImageHDU(cut["stamp"], name="VISDA_STAMP")
     stamp.header["UNIT"] = ("ct / s", "SCIENCE minus BACKGROUND")
     stamp.header["STMPROW"] = (cut["row"], "[pix] detector row of pixel 0")
     stamp.header["STMPCOL"] = (
