@@ -48,6 +48,9 @@ CORE_OUTER = 15
 # Captured fraction: flux in the circle of this radius [pix] at the
 # median position over the flux within CORE_OUTER of each frame's centroid.
 CAPTURE_RADIUS = 12
+# Half size [pix] of the target's pixel stamp (33 x 33), for pixel-level
+# decorrelation.
+STAMP_HALF = 16
 # Distance [pix] from the predicted position searched for the star.
 SEARCH_RADIUS = 15.0
 # Pixels added around the APERTURE target pixels for FLUX_A.
@@ -271,6 +274,35 @@ def core_fractions(cube, rows, columns, radii=CORE_RADII, outer=CORE_OUTER):
         f"core{radius}": (cube * (distance < radius)).sum(axis=(1, 2)) / total
         for radius in radii
     }
+
+
+def cutout(array, row, column, half, fill):
+    """Square cut-out of the last two axes of ``array``, 2 ``half`` + 1
+    pixels wide, about the pixel nearest (``row``, ``column``); ``fill``
+    beyond the array.
+
+    Returns
+    -------
+    stamp : np.ndarray
+        (..., 2 half + 1, 2 half + 1).
+    corner : tuple of int
+        Row and column in ``array`` of the stamp's first pixel.
+    """
+    size = 2 * half + 1
+    row0, column0 = int(round(row)) - half, int(round(column)) - half
+    stamp = np.full((*array.shape[:-2], size, size), fill, array.dtype)
+    low = (max(row0, 0), max(column0, 0))
+    high = (
+        min(row0 + size, array.shape[-2]),
+        min(column0 + size, array.shape[-1]),
+    )
+    if high[0] > low[0] and high[1] > low[1]:
+        stamp[
+            ...,
+            low[0] - row0 : high[0] - row0,
+            low[1] - column0 : high[1] - column0,
+        ] = array[..., low[0] : high[0], low[1] : high[1]]
+    return stamp, (row0, column0)
 
 
 def smooth_image(image):
@@ -942,6 +974,47 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
         for key in ("column", "centroid_column"):
             photometry[key] += hdr["ROISTRTX"]
         return photometry
+
+    def target_stamp(self, row, column, half=STAMP_HALF):
+        """Pixels of SCIENCE minus BACKGROUND, and their QUALITY, in a
+        square about the pixel nearest a detector position (for
+        pixel-level decorrelation).
+
+        Parameters
+        ----------
+        row, column : float
+            Detector position, e.g. the circle center of
+            `aperture_photometry`.
+        half : int
+            Half size of the square [pix].
+
+        Returns
+        -------
+        dict
+            ``stamp`` (frames, 2 half + 1, 2 half + 1) [ct/s], NaN beyond
+            the ROI; ``quality`` (2 half + 1, 2 half + 1), 0 beyond the
+            ROI; ``row`` and ``column``, the detector position of the
+            first pixel.
+        """
+        hdr = self[0].header
+        cube = (
+            self["SCIENCE"].data.astype(float)
+            - self["BACKGROUND"].data[:, None, None]
+        )
+        roi_row, roi_column = row - hdr["ROISTRTY"], column - hdr["ROISTRTX"]
+        stamp, (row0, column0) = cutout(
+            cube, roi_row, roi_column, half, np.nan
+        )
+        quality = np.zeros(cube.shape[1:], np.uint16)
+        if "QUALITY" in self:
+            quality = np.asarray(self["QUALITY"].data, np.uint16)
+        quality, _ = cutout(quality, roi_row, roi_column, half, 0)
+        return dict(
+            stamp=stamp,
+            quality=quality,
+            row=row0 + hdr["ROISTRTY"],
+            column=column0 + hdr["ROISTRTX"],
+        )
 
     def field_photometry(self, radii=APERTURE_RADII):
         """Flux of each field star (FIELD_TABLE) in circles around its

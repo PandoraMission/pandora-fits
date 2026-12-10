@@ -377,8 +377,10 @@ def test_visda_field_flux(tmp_path):
     path = tmp_path / "level3.fits"
     visda.to_level3().writeto(path)
     level3 = Level3HDUList(pf.open(path), warn=False)
-    assert [hdu.name for hdu in level3][-3:] == [
+    assert [hdu.name for hdu in level3][-5:] == [
         "VISDA_FLUX",
+        "VISDA_STAMP",
+        "VISDA_STAMP_QUALITY",
         "VISDA_FIELDS",
         "VISDA_FIELD_FLUX",
     ]
@@ -563,6 +565,28 @@ def test_dispersion_shift():
     tilted[:, 30] = np.nan
     assert np.allclose(dispersion_shift(tilted), 0, atol=1e-3)
     assert np.isnan(dispersion_shift(np.full((3, 2), 1.0))).all()
+
+
+def test_visda_stamp(tmp_path):
+    visda = level2("VISDA", 0, 20, 10.0)
+    path = tmp_path / "level3.fits"
+    visda.to_level3().writeto(path)
+    level3 = Level3HDUList(pf.open(path), warn=False)
+    stamp = level3["VISDA_STAMP"]
+    # 33 x 33 pixels about the pixel nearest the star (24, 26).
+    row0, column0 = 24 - 16, 26 - 16
+    assert stamp.data.shape == (20, 33, 33)
+    assert stamp.header["STMPROW"] == ROW0 + row0
+    assert stamp.header["STMPCOL"] == COLUMN0 + column0
+    cube = visda["SCIENCE"].data - visda["BACKGROUND"].data[:, None, None]
+    expected = cube[:, row0 : row0 + 33, column0 : column0 + 33]
+    # Compressed losslessly.
+    assert np.array_equal(stamp.data, expected)
+    quality = level3["VISDA_STAMP_QUALITY"].data
+    flagged = {
+        (row - row0, column - column0) for row, column in (NEAR_HOT, FAR_HOT)
+    }
+    assert set(zip(*np.nonzero(quality))) == flagged
 
 
 def test_visda_flux_without_scene_aperture():

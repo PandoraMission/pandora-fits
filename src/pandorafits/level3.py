@@ -304,6 +304,31 @@ def visda_flux_hdu(photometry):
     return hdu
 
 
+def visda_stamp_hdus(hdulist, photometry):
+    """VISDA_STAMP (SCIENCE minus BACKGROUND per frame, 33 x 33 pixels
+    about the circle center of VISDA_FLUX) and VISDA_STAMP_QUALITY (its
+    QUALITY), for pixel-level decorrelation
+    (`VISDALevel2HDUList.target_stamp`). Both are compressed losslessly."""
+    cut = hdulist.target_stamp(photometry["row"], photometry["column"])
+    # Floats compress losslessly only with GZIP and no quantization; one
+    # tile per frame.
+    stamp = fits.CompImageHDU(
+        cut["stamp"],
+        name="VISDA_STAMP",
+        compression_type="GZIP_2",
+        quantize_level=0.0,
+        tile_shape=(1, *cut["stamp"].shape[1:]),
+    )
+    stamp.header["UNIT"] = ("ct / s", "SCIENCE minus BACKGROUND")
+    stamp.header["STMPROW"] = (cut["row"], "[pix] detector row of pixel 0")
+    stamp.header["STMPCOL"] = (
+        cut["column"],
+        "[pix] detector column of pixel 0",
+    )
+    quality = fits.CompImageHDU(cut["quality"], name="VISDA_STAMP_QUALITY")
+    return [stamp, quality]
+
+
 def visda_field_hdus(hdulist):
     """VISDA_FIELDS (one row per field star) and VISDA_FIELD_FLUX (circle
     fluxes, centroids and shape per frame, one value per field star) of a
@@ -389,7 +414,8 @@ class Level3HDUList(PandoraHDUList):
     and the flux on the ROI edge). NIRDA also
     has its box spectra (NIRDA_FLUX, frames by rows) and their wavelengths
     and trace (NIRDA_TRACE); VISDA has the target's aperture fluxes
-    (VISDA_FLUX) and, with field ROIs, the field stars (VISDA_FIELDS) and
+    (VISDA_FLUX), its 33 x 33 pixel stamp per frame (VISDA_STAMP, with
+    VISDA_STAMP_QUALITY) and, with field ROIs, the field stars (VISDA_FIELDS) and
     their fluxes and shapes per frame (VISDA_FIELD_FLUX). An incomplete
     observation has only one of the two detectors, and only that
     detector's extensions.
@@ -464,6 +490,7 @@ class Level3HDUList(PandoraHDUList):
                     columns, cards = visda_frame_columns(hdulist, photometry)
                     extensions = [
                         visda_flux_hdu(photometry),
+                        *visda_stamp_hdus(hdulist, photometry),
                         *visda_field_hdus(hdulist),
                     ]
                 hdu, begin, end = frames_hdu(hdulist, columns, cards)

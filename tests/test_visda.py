@@ -5,7 +5,7 @@ import pytest
 # First-party/Local
 import pandorafits as pf
 from pandorafits import TESTDIR
-from pandorafits.visda import detect_star, sky_background
+from pandorafits.visda import cutout, detect_star, sky_background
 
 # A real VisSci file cut to 2 frames: 9 ROIs of 50 x 50 pixels, the target
 # in ROI 0 and a catalog star in each of the others.
@@ -70,3 +70,13 @@ def test_sky_background():
     bad[45, 5] = True
     cube[:, 45, 5] += 1e4
     assert np.allclose(sky_background(cube, bad, 25, 25), sky, atol=0.05)
+
+
+def test_cutout_beyond_the_edge():
+    image = np.arange(100.0).reshape(1, 10, 10)
+    stamp, corner = cutout(image, 1.4, 8.6, 2, np.nan)
+    assert corner == (-1, 7)
+    assert stamp.shape == (1, 5, 5)
+    # Row -1 and columns 10 and 11 are beyond the image.
+    assert np.isnan(stamp[0, 0]).all() and np.isnan(stamp[0, :, 3:]).all()
+    assert np.array_equal(stamp[0, 1:, :3], image[0, :4, 7:])
