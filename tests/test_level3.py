@@ -87,10 +87,50 @@ def nirda_hdus(nframes, seed=0):
     ]
 
 
+# Synthetic VISDA region: a Gaussian star that jitters, a sky level that
+# changes from frame to frame, and two hot pixels flagged in QUALITY, one
+# near the star (kept by every circle) and one 11.4 pixels from it (left
+# out of the R circles with its neighbors).
+VISDA_SIZE = 50
+STAR = (24.3, 25.6)
+STAR_FLUX = 1.0e5
+STAR_SIGMA = 2.0
+HOT_FLUX = 500.0
+NEAR_HOT, FAR_HOT = (27, 25), (24, 37)
+
+
+def visda_hdus(nframes, seed=0):
+    """SCIENCE, QUALITY and BACKGROUND extensions."""
+    rng = np.random.default_rng(seed)
+    rows, columns = np.mgrid[:VISDA_SIZE, :VISDA_SIZE]
+    star_rows = STAR[0] + rng.normal(0, 0.05, nframes)
+    star_columns = STAR[1] + rng.normal(0, 0.05, nframes)
+    distance2 = (rows[None] - star_rows[:, None, None]) ** 2 + (
+        columns[None] - star_columns[:, None, None]
+    ) ** 2
+    star = np.exp(-0.5 * distance2 / STAR_SIGMA**2)
+    star *= STAR_FLUX / (2 * np.pi * STAR_SIGMA**2)
+    background = 20.0 + rng.normal(0, 1.0, nframes)
+    science = (
+        star
+        + background[:, None, None]
+        + rng.normal(0, 1.0, (nframes, VISDA_SIZE, VISDA_SIZE))
+    )
+    quality = np.zeros((VISDA_SIZE, VISDA_SIZE), np.int16)
+    for pixel in (NEAR_HOT, FAR_HOT):
+        science[:, pixel[0], pixel[1]] += HOT_FLUX
+        quality[pixel] = 1
+    return [
+        fits.ImageHDU(science, name="SCIENCE"),
+        fits.ImageHDU(quality, name="QUALITY"),
+        fits.ImageHDU(background, name="BACKGROUND"),
+    ]
+
+
 def level2(instrument, start, nframes, exptime, targ_id="A", ra=100.0):
     """A small Level 2 file: frames of `exptime` seconds from `start`
-    seconds after JD0, timed at mid-exposure. NIRDA files have the
-    synthetic trace of `nirda_hdus`."""
+    seconds after JD0, timed at mid-exposure, with the synthetic images of
+    `nirda_hdus` or `visda_hdus`."""
     middle = JD0 + (start + exptime * (np.arange(nframes) + 0.5)) / DAY
     time = fits.ImageHDU(middle, name="TIME")
     time.header["TIMEPIXR"] = 0.5
@@ -115,6 +155,8 @@ def level2(instrument, start, nframes, exptime, targ_id="A", ra=100.0):
     hdus = [primary, time, exposure]
     if instrument == "NIRDA":
         hdus.extend(nirda_hdus(nframes))
+    else:
+        hdus.extend(visda_hdus(nframes))
     return LEVEL2_CLASSES[instrument](fits.HDUList(hdus), validate=False)
 
 
@@ -182,6 +224,36 @@ def test_nirda_spectra(tmp_path):
     assert trace["FILLED"][PEAK_ROW] > 0.6
     assert np.isnan(flux[:, PEAK_ROW]).all()
     assert trace["FILLED"][0] == 0
+
+
+def test_visda_flux(tmp_path):
+    visda = level2("VISDA", 0, 20, 10.0)
+    path = tmp_path / "level3.fits"
+    visda.to_level3().writeto(path)
+    level3 = Level3HDUList(pf.open(path), warn=False)
+    table = level3["VISDA_FLUX"]
+    flux = table.data
+    assert flux.columns.names == [
+        "FLUX_R10",
+        "FLUX_U10",
+        "FLUX_R12",
+        "FLUX_U12",
+        "FLUX_R15",
+        "FLUX_U15",
+    ]
+    assert len(flux) == 20
+    assert abs(table.header["STARROW"] - ROW0 - STAR[0]) < 0.05
+    assert abs(table.header["STARCOL"] - COLUMN0 - STAR[1]) < 0.05
+    # Every circle holds the star and the hot pixel near it; the far hot
+    # pixel is in the 12 and 15 pixel circles, and left out of R.
+    assert np.allclose(flux["FLUX_R10"], STAR_FLUX + HOT_FLUX, rtol=1e-3)
+    assert np.allclose(flux["FLUX_U10"], flux["FLUX_R10"], atol=5)
+    for radius in (12, 15):
+        assert np.allclose(
+            flux[f"FLUX_U{radius}"] - flux[f"FLUX_R{radius}"],
+            HOT_FLUX,
+            atol=15,
+        )
 
 
 def test_incomplete_observation(tmp_path):

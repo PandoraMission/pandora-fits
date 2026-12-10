@@ -28,6 +28,111 @@ __all__ = [
 ]
 
 
+# =============================================================================
+# Target photometry
+# =============================================================================
+# Circle radii [pix].
+APERTURE_RADII = (10, 12, 15)
+# Bad pixels farther than this from the star [pix] are left out of the
+# masked apertures with their 8 neighbors; nearer ones are kept, since
+# leaving them out makes the flux follow the jitter.
+MASK_BAD_BEYOND = 9.0
+# Half width [pix] of the window of the star's centroid.
+CENTROID_RADIUS = 12.0
+# Distance [pix] from the predicted position searched for the star.
+SEARCH_RADIUS = 15.0
+
+
+def circle_weights(shape, row, column, radius):
+    """Circle of ``radius`` around (``row``, ``column``) with soft edges:
+    each pixel weighs clip(radius + 0.5 - distance, 0, 1), so the flux
+    changes smoothly with the center.
+
+    Returns
+    -------
+    np.ndarray
+        ``shape``.
+    """
+    rows, columns = np.mgrid[: shape[0], : shape[1]]
+    distance = np.hypot(rows - row, columns - column)
+    return np.clip(radius + 0.5 - distance, 0, 1)
+
+
+def windowed_centroids(
+    cube, row, column, radius=CENTROID_RADIUS, iterations=3, threshold=0.05
+):
+    """Flux-weighted centroid of each frame within ``radius`` of a moving
+    center.
+
+    Pixels below ``threshold`` times the frame's peak in the window weigh
+    zero, so sky noise does not pull the centroid. The center starts at
+    (``row``, ``column``) and moves to the centroid ``iterations`` times.
+
+    Parameters
+    ----------
+    cube : np.ndarray
+        Background-subtracted (frames, rows, columns).
+
+    Returns
+    -------
+    rows, columns : np.ndarray
+        Centroid per frame.
+    """
+    n_frames = len(cube)
+    rows = np.full(n_frames, float(row))
+    columns = np.full(n_frames, float(column))
+    grid_rows, grid_columns = np.mgrid[: cube.shape[1], : cube.shape[2]]
+    for _ in range(iterations):
+        distance = np.hypot(
+            grid_rows[None] - rows[:, None, None],
+            grid_columns[None] - columns[:, None, None],
+        )
+        values = np.where(distance < radius, cube, 0.0)
+        peak = values.max(axis=(1, 2), keepdims=True)
+        weights = np.where(values > threshold * peak, values, 0.0)
+        total = weights.sum(axis=(1, 2))
+        good = total > 0
+        total = np.where(good, total, 1)
+        rows = np.where(
+            good, (weights * grid_rows).sum(axis=(1, 2)) / total, rows
+        )
+        columns = np.where(
+            good, (weights * grid_columns).sum(axis=(1, 2)) / total, columns
+        )
+    return rows, columns
+
+
+def locate_star(image, row, column, search_radius=SEARCH_RADIUS):
+    """Star near (``row``, ``column``) in a background-subtracted median
+    image: the brightest pixel of the image smoothed over 5 x 5 pixels
+    within ``search_radius``, then its windowed centroid.
+
+    Returns
+    -------
+    row, column : float
+    """
+    windows = np.lib.stride_tricks.sliding_window_view(
+        np.pad(image, 2), (5, 5)
+    )
+    smooth = windows.mean(axis=(2, 3))
+    rows, columns = np.mgrid[: image.shape[0], : image.shape[1]]
+    search = np.hypot(rows - row, columns - column) < search_radius
+    if not search.any():
+        search[:] = True
+    peak = np.unravel_index(
+        np.argmax(np.where(search, smooth, -np.inf)), image.shape
+    )
+    star_rows, star_columns = windowed_centroids(image[None], *peak)
+    return float(star_rows[0]), float(star_columns[0])
+
+
+def grow_mask_square(mask):
+    """`mask` with the 8 neighbors of each masked pixel."""
+    padded = np.pad(mask, 1)
+    windows = np.lib.stride_tricks.sliding_window_view(padded, (3, 3))
+    return windows.any(axis=(2, 3))
+
+
 @register_hdulist(
     lambda h: (
         h
@@ -458,6 +563,68 @@ class VISDALevel1HDUList(VISDALevel0HDUList):
 class VISDALevel2HDUList(VISDALevel1HDUList):
     filename = FORMATSDIR + "visda/level2_visda.xlsx"
     level = 2
+
+    def aperture_photometry(self, radii=APERTURE_RADII):
+        """Flux of the target in circles around its median position, in
+        every frame.
+
+        The star is found in the median of SCIENCE minus BACKGROUND near
+        the VECTORS position (`locate_star`); the circles (`circle_weights`)
+        are centered on the median of its per-frame centroids
+        (`windowed_centroids`). Each radius gives two fluxes: ``r`` leaves
+        out QUALITY-flagged pixels farther than ``MASK_BAD_BEYOND`` from the
+        star, with their 8 neighbors; ``u`` keeps every pixel.
+
+        Parameters
+        ----------
+        radii : sequence of int
+            Circle radii [pix].
+
+        Returns
+        -------
+        dict
+            ``flux_r<radius>`` and ``flux_u<radius>`` per frame [ct/s];
+            ``row`` and ``column``, the detector position of the circles.
+        """
+        hdr = self[0].header
+        cube = (
+            self["SCIENCE"].data.astype(float)
+            - self["BACKGROUND"].data[:, None, None]
+        )
+        shape = cube.shape[1:]
+        predicted = (shape[0] / 2, shape[1] / 2)
+        if "VECTORS" in self:
+            vectors = self["VECTORS"].data
+            predicted = (
+                np.nanmedian(vectors["posy"]) - hdr["ROISTRTY"],
+                np.nanmedian(vectors["posx"]) - hdr["ROISTRTX"],
+            )
+        star = locate_star(np.median(cube, axis=0), *predicted)
+        bad = np.zeros(shape, bool)
+        if "QUALITY" in self:
+            bad = self["QUALITY"].data != 0
+        grid_rows, grid_columns = np.mgrid[: shape[0], : shape[1]]
+
+        def far_from(row, column):
+            distance = np.hypot(grid_rows - row, grid_columns - column)
+            return bad & (distance > MASK_BAD_BEYOND)
+
+        # Far bad pixels (hot ones) would pull the centroids.
+        rows, columns = windowed_centroids(
+            np.where(far_from(*star), 0.0, cube), *star
+        )
+        row, column = np.median(rows), np.median(columns)
+        usable = ~grow_mask_square(far_from(row, column))
+        photometry = {}
+        for radius in radii:
+            weights = circle_weights(shape, row, column, radius)
+            photometry[f"flux_r{radius}"] = (cube * (weights * usable)).sum(
+                axis=(1, 2)
+            )
+            photometry[f"flux_u{radius}"] = (cube * weights).sum(axis=(1, 2))
+        photometry["row"] = hdr["ROISTRTY"] + row
+        photometry["column"] = hdr["ROISTRTX"] + column
+        return photometry
 
 
 @register_hdulist(

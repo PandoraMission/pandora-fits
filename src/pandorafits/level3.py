@@ -14,6 +14,7 @@ from . import FORMATSDIR, __version__
 from .fits import PandoraHDUList
 from .io import register_hdulist
 from .nirda import BOX_WIDTH
+from .visda import MASK_BAD_BEYOND
 
 __all__ = ["Level3HDUList"]
 
@@ -104,6 +105,34 @@ def nirda_spectra_hdus(hdulist, box_width=BOX_WIDTH):
     return [flux, trace]
 
 
+def visda_flux_hdu(hdulist):
+    """VISDA_FLUX: the target's flux per frame in circles, with (``R``) and
+    without (``U``) the far bad pixels, of a VISDA Level 2 file
+    (`VISDALevel2HDUList.aperture_photometry`)."""
+    photometry = hdulist.aperture_photometry()
+    columns = [
+        fits.Column(
+            name=f"FLUX_{name[5:].upper()}",
+            format="D",
+            unit="ct / s",
+            array=values,
+        )
+        for name, values in photometry.items()
+        if name.startswith("flux_")
+    ]
+    hdu = fits.BinTableHDU.from_columns(columns, name="VISDA_FLUX")
+    hdu.header["STARROW"] = (photometry["row"], "[pix] circle center row")
+    hdu.header["STARCOL"] = (
+        photometry["column"],
+        "[pix] circle center column",
+    )
+    hdu.header["MASKDIST"] = (
+        MASK_BAD_BEYOND,
+        "[pix] R circles leave out bad pixels beyond",
+    )
+    return hdu
+
+
 @register_hdulist(
     lambda h: (
         h
@@ -114,10 +143,11 @@ def nirda_spectra_hdus(hdulist, box_width=BOX_WIDTH):
 class Level3HDUList(PandoraHDUList):
     """One observation: the NIRDA and VISDA files that were taken together.
 
-    Each detector has a FRAMES table; NIRDA also has its box spectra
+    Each detector has a FRAMES table. NIRDA also has its box spectra
     (NIRDA_FLUX, frames by rows) and their wavelengths and trace
-    (NIRDA_TRACE). An incomplete observation has only one of the two
-    detectors, and only that detector's extensions.
+    (NIRDA_TRACE); VISDA has the target's aperture fluxes (VISDA_FLUX).
+    An incomplete observation has only one of the two detectors, and only
+    that detector's extensions.
     """
 
     filename = FORMATSDIR + "level3/level3.xlsx"
@@ -185,6 +215,8 @@ class Level3HDUList(PandoraHDUList):
                 ends.append(end)
                 if instrument == "NIRDA":
                     hdus.extend(nirda_spectra_hdus(by_instrument[instrument]))
+                else:
+                    hdus.append(visda_flux_hdu(by_instrument[instrument]))
         primary.header["DATE-BEG"] = min(begins).utc.isot
         primary.header["DATE-END"] = max(ends).utc.isot
         primary.header["NEXTEND"] = len(hdus) - 1
