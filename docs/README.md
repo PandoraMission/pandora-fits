@@ -7,7 +7,7 @@ Tools to work with fits files from Pandora.
 
 `pandora-fits` wraps `astropy.io.fits.HDUList` classes to ensure that files conform to Pandora FITS standards.
 
-The standards are defined using excel files in the `src/pandorasat/formats/` folder. Changing these files will change the standards that this tool checks against.
+The standards are defined using excel files in the `src/pandorafits/formats/` folder. Changing these files will change the standards that this tool checks against.
 
 ## Pandora Detectors
 
