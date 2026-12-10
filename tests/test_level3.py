@@ -389,6 +389,77 @@ def test_visda_field_flux(tmp_path):
         assert np.allclose(difference[:, 1], 0)
 
 
+def test_frame_columns():
+    nirda = level2("NIRDA", 0, 30, 6.3)
+    visda = level2("VISDA", 0, 20, 10.0)
+    for hdu in field_hdus(20):
+        visda.append(hdu)
+    level3 = Level3HDUList.from_level2(nirda, visda)
+    frames = level3["NIRDA_FRAMES"].data
+    assert frames.columns.names[3:] == [
+        "COLUMN",
+        "WIDTH",
+        "BACKGROUND",
+        "POSX",
+        "POSY",
+    ]
+    # The trace centroid is the flux-weighted trace column over the
+    # extracted rows; its width is the trace sigma.
+    weights = np.where(
+        np.arange(NIRDA_ROWS) != PEAK_ROW, row_flux_truth(), 0.0
+    )
+    centroid = COLUMN0 + np.average(trace_center_truth(), weights=weights)
+    assert np.allclose(frames["COLUMN"], centroid, atol=0.005)
+    assert np.allclose(frames["WIDTH"], TRACE_SIGMA, atol=0.01)
+    assert np.allclose(
+        frames["BACKGROUND"], np.median(nirda["BACKGROUND"].data, axis=1)
+    )
+    # Without VECTORS there is no predicted position.
+    assert np.isnan(frames["POSX"]).all() and np.isnan(frames["POSY"]).all()
+
+    frames = level3["VISDA_FRAMES"].data
+    assert frames.columns.names[3:] == [
+        "ROW",
+        "COLUMN",
+        "WIDTH",
+        "ELONG",
+        "SKEW",
+        "CORE3",
+        "CORE5",
+        "CORE8",
+        "BACKGROUND",
+        "POSX",
+        "POSY",
+    ]
+    # The star's jitter, drawn first in `visda_hdus`.
+    rng = np.random.default_rng(0)
+    star_rows = ROW0 + STAR[0] + rng.normal(0, 0.05, 20)
+    star_columns = COLUMN0 + STAR[1] + rng.normal(0, 0.05, 20)
+    assert np.allclose(frames["ROW"], star_rows, atol=0.03)
+    assert np.allclose(frames["COLUMN"], star_columns, atol=0.03)
+    # Moments of the pixels above 5% of the peak (within 4.9 pixels for
+    # sigma 2) give a width of 2.60 for a round Gaussian.
+    assert np.allclose(frames["WIDTH"], 2.60, atol=0.03)
+    assert np.allclose(frames["ELONG"], 0, atol=0.02)
+    assert np.allclose(frames["SKEW"], 0, atol=0.02)
+    # Whole pixels cross the 3 pixel edge as the star jitters.
+    for radius in (3, 5, 8):
+        core = 1 - np.exp(-0.5 * radius**2 / STAR_SIGMA**2)
+        assert np.allclose(frames[f"CORE{radius}"], core, atol=0.03)
+    assert np.allclose(frames["BACKGROUND"], visda["BACKGROUND"].data)
+    assert np.isnan(frames["POSX"]).all()
+
+    # Field stars: the same shape columns, one value per field star.
+    flux = level3["VISDA_FIELD_FLUX"].data
+    assert flux["WIDTH"].shape == (20, 2)
+    corners = np.array(FIELD_CORNERS)
+    stars = np.array(FIELD_STARS)[:, :2]
+    assert np.allclose(flux["ROW"], (corners + stars)[:, 0], atol=0.02)
+    assert np.allclose(flux["COLUMN"], (corners + stars)[:, 1], atol=0.02)
+    assert np.allclose(flux["WIDTH"], 2.60, atol=0.03)
+    assert np.allclose(flux["CORE5"], 0.956, atol=0.01)
+
+
 def test_visda_flux_without_scene_aperture():
     visda = level2("VISDA", 0, 5, 10.0)
     visda["APERTURE"].data[:] = 0

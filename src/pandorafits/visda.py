@@ -39,8 +39,12 @@ APERTURE_RADII = (10, 12, 15)
 # masked apertures with their 8 neighbors; nearer ones are kept, since
 # leaving them out makes the flux follow the jitter.
 MASK_BAD_BEYOND = 9.0
-# Half width [pix] of the window of the star's centroid.
+# Half width [pix] of the window of the star's centroid and moments.
 CENTROID_RADIUS = 12.0
+# Core fractions: flux within these radii [pix] over the flux within
+# CORE_OUTER [pix] of each frame's centroid.
+CORE_RADII = (3, 5, 8)
+CORE_OUTER = 15
 # Distance [pix] from the predicted position searched for the star.
 SEARCH_RADIUS = 15.0
 # Pixels added around the APERTURE target pixels for FLUX_A.
@@ -144,7 +148,9 @@ def circle_photometry(cube, bad, star, radii=APERTURE_RADII):
     it, since hot ones would pull it. The circles (`circle_weights`) are
     centered on the median centroid. Each radius gives two fluxes: ``r``
     leaves out flagged pixels farther than ``MASK_BAD_BEYOND`` from the
-    star, with their 8 neighbors; ``u`` keeps every pixel.
+    star, with their 8 neighbors; ``u`` keeps every pixel. The shape of the
+    star in each frame (`psf_moments`, `core_fractions`) is measured about
+    its centroid, also without those flagged pixels.
 
     Parameters
     ----------
@@ -160,8 +166,10 @@ def circle_photometry(cube, bad, star, radii=APERTURE_RADII):
     Returns
     -------
     dict
-        ``flux_r<radius>`` and ``flux_u<radius>`` per frame; ``row`` and
-        ``column``, the center of the circles in ``cube``.
+        Per frame: ``flux_r<radius>`` and ``flux_u<radius>``;
+        ``centroid_row`` and ``centroid_column``; ``width``, ``elongation``
+        and ``skew``; ``core<radius>``. ``row`` and ``column``: the center
+        of the circles. Positions are in ``cube``.
     """
     shape = cube.shape[1:]
     grid_rows, grid_columns = np.mgrid[: shape[0], : shape[1]]
@@ -170,9 +178,8 @@ def circle_photometry(cube, bad, star, radii=APERTURE_RADII):
         distance = np.hypot(grid_rows - row, grid_columns - column)
         return bad & (distance > MASK_BAD_BEYOND)
 
-    rows, columns = windowed_centroids(
-        np.where(far_from(*star), 0.0, cube), *star
-    )
+    clean = np.where(far_from(*star), 0.0, cube)
+    rows, columns = windowed_centroids(clean, *star)
     row, column = float(np.median(rows)), float(np.median(columns))
     usable = ~grow_mask(far_from(row, column), diagonal=True)
     photometry = {}
@@ -182,9 +189,73 @@ def circle_photometry(cube, bad, star, radii=APERTURE_RADII):
             axis=(1, 2)
         )
         photometry[f"flux_u{radius}"] = (cube * weights).sum(axis=(1, 2))
+    photometry["centroid_row"] = rows
+    photometry["centroid_column"] = columns
+    photometry.update(psf_moments(clean, rows, columns))
+    photometry.update(core_fractions(clean, rows, columns))
     photometry["row"] = row
     photometry["column"] = column
     return photometry
+
+
+def frame_distances(shape, rows, columns):
+    """Distance of every pixel from each frame's (``rows``, ``columns``):
+    (frames, ``shape[0]``, ``shape[1]``)."""
+    grid_rows, grid_columns = np.mgrid[: shape[0], : shape[1]]
+    return np.hypot(
+        grid_rows[None] - np.asarray(rows)[:, None, None],
+        grid_columns[None] - np.asarray(columns)[:, None, None],
+    )
+
+
+def psf_moments(cube, rows, columns, radius=CENTROID_RADIUS, threshold=0.05):
+    """Second moments of the star about each frame's centroid, within
+    ``radius``, from the pixels above ``threshold`` times the frame's peak
+    (as `windowed_centroids`).
+
+    Returns
+    -------
+    dict
+        Per frame: ``width`` (square root of the trace [pix]),
+        ``elongation`` ((row variance - column variance) / trace) and
+        ``skew`` (2 covariance / trace).
+    """
+    rows, columns = np.asarray(rows), np.asarray(columns)
+    distance = frame_distances(cube.shape[1:], rows, columns)
+    values = np.where(distance < radius, cube, 0.0)
+    peak = values.max(axis=(1, 2), keepdims=True)
+    weights = np.where(values > threshold * peak, values, 0.0)
+    grid_rows, grid_columns = np.mgrid[: cube.shape[1], : cube.shape[2]]
+    d_row = grid_rows[None] - rows[:, None, None]
+    d_column = grid_columns[None] - columns[:, None, None]
+    total = np.maximum(weights.sum(axis=(1, 2)), 1e-12)
+    var_row = (weights * d_row**2).sum(axis=(1, 2)) / total
+    var_column = (weights * d_column**2).sum(axis=(1, 2)) / total
+    covariance = (weights * d_row * d_column).sum(axis=(1, 2)) / total
+    trace = np.maximum(var_row + var_column, 1e-12)
+    return dict(
+        width=np.sqrt(trace),
+        elongation=(var_row - var_column) / trace,
+        skew=2 * covariance / trace,
+    )
+
+
+def core_fractions(cube, rows, columns, radii=CORE_RADII, outer=CORE_OUTER):
+    """Flux within each of ``radii`` of each frame's centroid over the
+    flux within ``outer`` (the concentration of the PSF, which follows
+    focus).
+
+    Returns
+    -------
+    dict
+        ``core<radius>`` per frame.
+    """
+    distance = frame_distances(cube.shape[1:], rows, columns)
+    total = (cube * (distance < outer)).sum(axis=(1, 2))
+    return {
+        f"core{radius}": (cube * (distance < radius)).sum(axis=(1, 2)) / total
+        for radius in radii
+    }
 
 
 def smooth_image(image):
@@ -821,8 +892,10 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
         -------
         dict
             ``flux_r<radius>``, ``flux_u<radius>`` and ``flux_a`` per frame
-            [ct/s]; ``row`` and ``column``, the detector position of the
+            [ct/s]; the per-frame centroids and shape of
+            `circle_photometry`; ``row`` and ``column``, the position of the
             circles; ``aperture_pixels``, the size of the ``a`` aperture.
+            Positions are detector pixels.
         """
         hdr = self[0].header
         cube = (
@@ -849,8 +922,10 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
             else np.full(len(cube), np.nan)
         )
         photometry["aperture_pixels"] = int(aperture.sum())
-        photometry["row"] += hdr["ROISTRTY"]
-        photometry["column"] += hdr["ROISTRTX"]
+        for key in ("row", "centroid_row"):
+            photometry[key] += hdr["ROISTRTY"]
+        for key in ("column", "centroid_column"):
+            photometry[key] += hdr["ROISTRTX"]
         return photometry
 
     def field_photometry(self, radii=APERTURE_RADII):
@@ -867,9 +942,10 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
         Returns
         -------
         dict or None
-            ``flux_r<radius>`` and ``flux_u<radius>`` (frames, field ROIs)
-            [ct/s]; ``row`` and ``column``, the detector position of each
-            ROI's circles; None without field ROIs.
+            The per-frame values of `circle_photometry` (frames, field
+            ROIs), fluxes in ct/s; ``row`` and ``column``, the position of
+            each ROI's circles; positions in detector pixels. None without
+            field ROIs.
         """
         if "FIELD_TABLE" not in self:
             return None
@@ -887,8 +963,10 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
                 entry["STARCOL"] - entry["ROISTRTX"],
             )
             photometry = circle_photometry(cube, quality != 0, star, radii)
-            photometry["row"] += entry["ROISTRTY"]
-            photometry["column"] += entry["ROISTRTX"]
+            for key in ("row", "centroid_row"):
+                photometry[key] += entry["ROISTRTY"]
+            for key in ("column", "centroid_column"):
+                photometry[key] += entry["ROISTRTX"]
             measured.append(photometry)
         return {
             key: np.stack([m[key] for m in measured], axis=-1)

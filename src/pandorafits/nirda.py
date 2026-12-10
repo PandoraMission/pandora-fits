@@ -1108,6 +1108,12 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
         (`fill_masked`). Rows where filled pixels carry more than
         ``MAX_FILLED_FRACTION`` of the box flux are NaN.
 
+        The trace position and width in each frame are measured on the
+        filled image, from the positive pixels of the box in the extracted
+        rows: the flux-weighted column (as the pipeline's ``dx``) and the
+        rms of the columns about the fitted trace, after removing the
+        frame's mean offset from it.
+
         Parameters
         ----------
         box_width : float
@@ -1119,7 +1125,8 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
             ``flux`` (frames, rows) [ct/s]; per row, ``row`` (detector
             row), ``wavelength`` [um] (WAVELENGTH_SOLUTION), ``column``
             (trace center, detector column) and ``filled`` (fraction of the
-            box flux in filled pixels).
+            box flux in filled pixels); per frame, ``centroid_column``
+            (detector column) and ``width`` [columns].
         """
         hdr = self[0].header
         image = (
@@ -1164,10 +1171,28 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
         flux = np.where(
             valid[None], (filled * weights[None]).sum(axis=2), np.nan
         )
+
+        trace = np.where(
+            ((weights > 0) & valid[:, None])[None],
+            np.clip(np.nan_to_num(filled), 0, None),
+            0.0,
+        )
+        total = np.where(
+            trace.sum(axis=(1, 2)) > 0, trace.sum(axis=(1, 2)), np.nan
+        )
+        columns = np.arange(n_columns)
+        offset = columns[None, :] - center[:, None]
+        mean_offset = (trace * offset[None]).sum(axis=(1, 2)) / total
+        variance = (
+            trace * (offset[None] - mean_offset[:, None, None]) ** 2
+        ).sum(axis=(1, 2)) / total
         return dict(
             flux=flux,
             row=hdr["ROISTRTY"] + np.arange(n_rows),
             wavelength=np.asarray(wavelength, float),
             column=hdr["ROISTRTX"] + center,
             filled=fraction,
+            centroid_column=hdr["ROISTRTX"]
+            + (trace * columns).sum(axis=(1, 2)) / total,
+            width=np.sqrt(variance),
         )

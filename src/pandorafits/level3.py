@@ -14,7 +14,7 @@ from . import FORMATSDIR, __version__
 from .fits import PandoraHDUList
 from .io import register_hdulist
 from .nirda import BOX_WIDTH
-from .visda import APERTURE_GROW, MASK_BAD_BEYOND
+from .visda import APERTURE_GROW, CORE_RADII, MASK_BAD_BEYOND
 
 __all__ = ["Level3HDUList"]
 
@@ -47,9 +47,21 @@ TARGET_CARDS = [
 INSTRUMENTS = ["NIRDA", "VISDA"]
 
 
-def frames_hdu(hdulist):
-    """Per-frame table of a Level 2 file: mid-exposure time, exposure time
-    and the frame's index in the file."""
+# Per-frame star measurements of `visda.circle_photometry`: key, column
+# name and unit.
+SHAPE_COLUMNS = [
+    ("centroid_row", "ROW", "pix"),
+    ("centroid_column", "COLUMN", "pix"),
+    ("width", "WIDTH", "pix"),
+    ("elongation", "ELONG", None),
+    ("skew", "SKEW", None),
+    *[(f"core{radius}", f"CORE{radius}", None) for radius in CORE_RADII],
+]
+
+
+def frames_hdu(hdulist, columns=()):
+    """Per-frame table of a Level 2 file: mid-exposure time, exposure time,
+    the frame's index in the file, and ``columns``."""
     instrument = hdulist[0].header["INSTRMNT"]
     start, end = hdulist.exposure_windows
     exptime = u.Quantity(hdulist.exptime).to(u.s).value
@@ -63,6 +75,7 @@ def frames_hdu(hdulist):
             ),
             fits.Column(name="EXPTIME", format="D", unit="s", array=exptime),
             fits.Column(name="FRAME", format="K", array=np.arange(len(start))),
+            *columns,
         ],
         name=f"{instrument}_FRAMES",
     )
@@ -76,11 +89,70 @@ def frames_hdu(hdulist):
     return hdu, start.min(), end.max()
 
 
-def nirda_spectra_hdus(hdulist, box_width=BOX_WIDTH):
+def pointing_columns(hdulist):
+    """POSX and POSY: the target's detector position predicted from the
+    attitude in each frame (VECTORS), NaN without VECTORS."""
+    n_frames = len(hdulist["TIME"].data)
+    columns = []
+    for name in ("POSX", "POSY"):
+        values = np.full(n_frames, np.nan)
+        if "VECTORS" in hdulist:
+            values = hdulist["VECTORS"].data[name.lower()]
+        columns.append(
+            fits.Column(name=name, format="D", unit="pix", array=values)
+        )
+    return columns
+
+
+def nirda_frame_columns(hdulist, spectra):
+    """Per-frame NIRDA columns: trace centroid and width
+    (`NIRDALevel2HDUList.extract_spectra`), median row background, and the
+    predicted target position."""
+    return [
+        fits.Column(
+            name="COLUMN",
+            format="D",
+            unit="pix",
+            array=spectra["centroid_column"],
+        ),
+        fits.Column(
+            name="WIDTH", format="D", unit="pix", array=spectra["width"]
+        ),
+        fits.Column(
+            name="BACKGROUND",
+            format="D",
+            unit="ct / s",
+            array=np.median(hdulist["BACKGROUND"].data, axis=1),
+        ),
+        *pointing_columns(hdulist),
+    ]
+
+
+def visda_frame_columns(hdulist, photometry):
+    """Per-frame VISDA columns: the target's centroid and shape
+    (`VISDALevel2HDUList.aperture_photometry`), background, and the
+    predicted target position."""
+    return [
+        *[
+            fits.Column(
+                name=name, format="D", unit=unit, array=photometry[key]
+            )
+            for key, name, unit in SHAPE_COLUMNS
+        ],
+        fits.Column(
+            name="BACKGROUND",
+            format="D",
+            unit="ct / s",
+            array=hdulist["BACKGROUND"].data,
+        ),
+        *pointing_columns(hdulist),
+    ]
+
+
+def nirda_spectra_hdus(spectra, box_width=BOX_WIDTH):
     """NIRDA_FLUX (box flux per frame and row) and NIRDA_TRACE (wavelength,
-    trace column and filled fraction per row) of a NIRDA Level 2 file
-    (`NIRDALevel2HDUList.extract_spectra`)."""
-    spectra = hdulist.extract_spectra(box_width)
+    trace column and filled fraction per row) from
+    `NIRDALevel2HDUList.extract_spectra`."""
     flux = fits.ImageHDU(spectra["flux"], name="NIRDA_FLUX")
     flux.header["UNIT"] = ("ct / s", "box flux per frame and row")
     flux.header["BOXWIDTH"] = (box_width, "[pix] box width")
@@ -105,12 +177,10 @@ def nirda_spectra_hdus(hdulist, box_width=BOX_WIDTH):
     return [flux, trace]
 
 
-def visda_flux_hdu(hdulist):
+def visda_flux_hdu(photometry):
     """VISDA_FLUX: the target's flux per frame in circles, with (``R``) and
     without (``U``) the far bad pixels, and in the grown scene aperture
-    (``A``), of a VISDA Level 2 file
-    (`VISDALevel2HDUList.aperture_photometry`)."""
-    photometry = hdulist.aperture_photometry()
+    (``A``), from `VISDALevel2HDUList.aperture_photometry`."""
     columns = [
         fits.Column(
             name=f"FLUX_{name[5:].upper()}",
@@ -144,9 +214,9 @@ def visda_flux_hdu(hdulist):
 
 def visda_field_hdus(hdulist):
     """VISDA_FIELDS (one row per field star) and VISDA_FIELD_FLUX (circle
-    fluxes per frame, one value per field star) of a VISDA Level 2 file
-    with field ROIs (`VISDALevel2HDUList.field_photometry`); empty without
-    them."""
+    fluxes, centroids and shape per frame, one value per field star) of a
+    VISDA Level 2 file with field ROIs
+    (`VISDALevel2HDUList.field_photometry`); empty without them."""
     photometry = hdulist.field_photometry()
     if photometry is None:
         return []
@@ -180,17 +250,25 @@ def visda_field_hdus(hdulist):
         ],
         name="VISDA_FIELDS",
     )
-    n_fields = len(table)
+    form = f"{len(table)}D"
     flux = fits.BinTableHDU.from_columns(
         [
-            fits.Column(
-                name=f"FLUX_{name[5:].upper()}",
-                format=f"{n_fields}D",
-                unit="ct / s",
-                array=values,
-            )
-            for name, values in photometry.items()
-            if name.startswith("flux_")
+            *[
+                fits.Column(
+                    name=f"FLUX_{name[5:].upper()}",
+                    format=form,
+                    unit="ct / s",
+                    array=values,
+                )
+                for name, values in photometry.items()
+                if name.startswith("flux_")
+            ],
+            *[
+                fits.Column(
+                    name=name, format=form, unit=unit, array=photometry[key]
+                )
+                for key, name, unit in SHAPE_COLUMNS
+            ],
         ],
         name="VISDA_FIELD_FLUX",
     )
@@ -211,12 +289,15 @@ def visda_field_hdus(hdulist):
 class Level3HDUList(PandoraHDUList):
     """One observation: the NIRDA and VISDA files that were taken together.
 
-    Each detector has a FRAMES table. NIRDA also has its box spectra
-    (NIRDA_FLUX, frames by rows) and their wavelengths and trace
-    (NIRDA_TRACE); VISDA has the target's aperture fluxes (VISDA_FLUX)
-    and, with field ROIs, the field stars (VISDA_FIELDS) and their fluxes
-    (VISDA_FIELD_FLUX). An incomplete observation has only one of the two
-    detectors, and only that detector's extensions.
+    Each detector has a FRAMES table: time, exposure time, and the
+    per-frame centroid, width, background and predicted target position
+    (VISDA also the PSF elongation, skew and core fractions). NIRDA also
+    has its box spectra (NIRDA_FLUX, frames by rows) and their wavelengths
+    and trace (NIRDA_TRACE); VISDA has the target's aperture fluxes
+    (VISDA_FLUX) and, with field ROIs, the field stars (VISDA_FIELDS) and
+    their fluxes and shapes per frame (VISDA_FIELD_FLUX). An incomplete
+    observation has only one of the two detectors, and only that
+    detector's extensions.
     """
 
     filename = FORMATSDIR + "level3/level3.xlsx"
@@ -278,15 +359,22 @@ class Level3HDUList(PandoraHDUList):
         for instrument in INSTRUMENTS:
             primary.header[f"HAS{instrument}"] = instrument in by_instrument
             if instrument in by_instrument:
-                hdu, begin, end = frames_hdu(by_instrument[instrument])
-                hdus.append(hdu)
+                hdulist = by_instrument[instrument]
+                if instrument == "NIRDA":
+                    spectra = hdulist.extract_spectra(BOX_WIDTH)
+                    columns = nirda_frame_columns(hdulist, spectra)
+                    extensions = nirda_spectra_hdus(spectra, BOX_WIDTH)
+                else:
+                    photometry = hdulist.aperture_photometry()
+                    columns = visda_frame_columns(hdulist, photometry)
+                    extensions = [
+                        visda_flux_hdu(photometry),
+                        *visda_field_hdus(hdulist),
+                    ]
+                hdu, begin, end = frames_hdu(hdulist, columns)
+                hdus.extend([hdu, *extensions])
                 begins.append(begin)
                 ends.append(end)
-                if instrument == "NIRDA":
-                    hdus.extend(nirda_spectra_hdus(by_instrument[instrument]))
-                else:
-                    hdus.append(visda_flux_hdu(by_instrument[instrument]))
-                    hdus.extend(visda_field_hdus(by_instrument[instrument]))
         primary.header["DATE-BEG"] = min(begins).utc.isot
         primary.header["DATE-END"] = max(ends).utc.isot
         primary.header["NEXTEND"] = len(hdus) - 1
