@@ -16,6 +16,7 @@ from .fits import PandoraHDUList
 from .io import register_hdulist
 from .report import ReportMixins
 from .reshape import array_to_panels, panels_to_array, panels_to_cube
+from .processing import full_reference_image
 from .utils import grow_mask
 
 # from .scene import get_VISDA_scene, get_VISDAFFI_scene
@@ -44,6 +45,14 @@ CENTROID_RADIUS = 12.0
 SEARCH_RADIUS = 15.0
 # Pixels added around the APERTURE target pixels for FLUX_A.
 APERTURE_GROW = 2
+# Field ROIs: a star is detected when the peak of the median image,
+# smoothed over 5 x 5 pixels, is this many times the noise of that smoothed
+# image; sky pixels are farther than FIELD_SKY_RADIUS [pix] from the star;
+# an onboard catalog star (STAR_TABLE) within CATALOG_MATCH_RADIUS [pix] is
+# the field star.
+DETECTION_SIGMA = 10.0
+FIELD_SKY_RADIUS = 15.0
+CATALOG_MATCH_RADIUS = 10.0
 
 
 def circle_weights(shape, row, column, radius):
@@ -114,10 +123,7 @@ def locate_star(image, row, column, search_radius=SEARCH_RADIUS):
     -------
     row, column : float
     """
-    windows = np.lib.stride_tricks.sliding_window_view(
-        np.pad(image, 2), (5, 5)
-    )
-    smooth = windows.mean(axis=(2, 3))
+    smooth = smooth_image(image)
     rows, columns = np.mgrid[: image.shape[0], : image.shape[1]]
     search = np.hypot(rows - row, columns - column) < search_radius
     if not search.any():
@@ -127,6 +133,60 @@ def locate_star(image, row, column, search_radius=SEARCH_RADIUS):
     )
     star_rows, star_columns = windowed_centroids(image[None], *peak)
     return float(star_rows[0]), float(star_columns[0])
+
+
+def smooth_image(image):
+    """Mean of each pixel's 5 x 5 neighborhood (zero beyond the edges)."""
+    windows = np.lib.stride_tricks.sliding_window_view(
+        np.pad(image, 2), (5, 5)
+    )
+    return windows.mean(axis=(2, 3))
+
+
+def detect_star(image, threshold=DETECTION_SIGMA):
+    """Brightest star of a background-subtracted median image, if any.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        (rows, columns), zero at bad pixels.
+    threshold : float
+        Least peak of the smoothed image (`smooth_image`) over its robust
+        noise.
+
+    Returns
+    -------
+    tuple of float or None
+        Row, column and significance; None without a star.
+    """
+    smooth = smooth_image(image)
+    level = np.median(smooth)
+    noise = 1.4826 * np.median(np.abs(smooth - level))
+    significance = (smooth.max() - level) / noise if noise > 0 else 0.0
+    if significance < threshold:
+        return None
+    peak = np.unravel_index(np.argmax(smooth), image.shape)
+    row, column = locate_star(image, *peak, search_radius=1)
+    return row, column, float(significance)
+
+
+def sky_background(cube, bad, row, column, radius=FIELD_SKY_RADIUS):
+    """Sky level of each frame: the median of the pixels farther than
+    ``radius`` from the star at (``row``, ``column``), unflagged, and less
+    than 5 robust sigma above the sky in the median image (other sources).
+
+    Returns
+    -------
+    np.ndarray
+        Per frame.
+    """
+    rows, columns = np.mgrid[: cube.shape[1], : cube.shape[2]]
+    sky = (np.hypot(rows - row, columns - column) > radius) & ~bad
+    median = np.median(cube, axis=0)
+    residual = median - np.median(median[sky])
+    sigma = 1.4826 * np.median(np.abs(residual[sky]))
+    sky &= residual < 5 * sigma
+    return np.median(cube[:, sky], axis=1)
 
 
 @register_hdulist(
@@ -541,6 +601,131 @@ class VISDALevel1HDUList(VISDALevel0HDUList):
         )
         bkgaper = (thumb < 5) & (self.bkg_aperture)
         return np.nanmedian(self["SCIENCE"].data[:, bkgaper], axis=1)
+
+    def field_hdus(self, target_index):
+        """Level 2 extensions of the field ROIs (all but the target's) that
+        hold a detected star, calibrated like the target ROI.
+
+        Each ROI is bias subtracted (times FRMPCOAD) and divided by EXPTIME;
+        QUALITY is the pandoraref bad-pixel map. The star is the brightest
+        source of the median image (`detect_star`); the sky of each frame is
+        measured away from it (`sky_background`). The onboard STAR_TABLE
+        catalog star nearest the star, within ``CATALOG_MATCH_RADIUS``,
+        gives its catalog position and magnitude.
+
+        Parameters
+        ----------
+        target_index : int
+            ROI of the target, left out.
+
+        Returns
+        -------
+        list of astropy.io.fits HDUs
+            FIELD_SCIENCE (roi, frame, row, column) [ct/s], FIELD_QUALITY
+            (roi, row, column), FIELD_BACKGROUND (roi, frame) [ct/s/pixel]
+            and FIELD_TABLE (one row per ROI); empty without a field star.
+        """
+        hdr = self[0].header
+        size = self.ROI_size[0]
+        counts = self.data_list
+        exptime = self.exptime.to(u.s).value[:, None, None]
+        bias = full_reference_image(self.reference, "bias") * self.frmpcoad
+        bad_pixel = full_reference_image(self.reference, "bad_pixel")
+        # Onboard catalog stars: detector row and column, RA, Dec and
+        # magnitude. STAR_TABLE is an ASCII table, whose columns cannot be
+        # read from an empty selection, so the columns are read first.
+        stars = self["STAR_TABLE"].data
+        catalog = np.column_stack(
+            [
+                np.asarray(stars[name], float)
+                for name in (
+                    "yCen",
+                    "xCen",
+                    "CatalogRA",
+                    "CatalogDec",
+                    "CatalogMag",
+                )
+            ]
+        )[np.asarray(stars["CatalogStar"]) == 1]
+        catalog[:, 0] += hdr["ROISTRTY"]
+        catalog[:, 1] += hdr["ROISTRTX"]
+
+        science, quality, background, table = [], [], [], []
+        for roi, (row0, column0) in enumerate(self.ROI_corners):
+            if roi == target_index:
+                continue
+            window = (slice(row0, row0 + size), slice(column0, column0 + size))
+            rate = (counts[:, roi].astype(float) - bias[window]) / exptime
+            bad = bad_pixel[window] != 0
+            median = np.median(rate, axis=0)
+            median -= np.median(median[~bad])
+            star = detect_star(np.where(bad, 0.0, median))
+            if star is None:
+                logger.info(f"No star detected in field ROI {roi}.")
+                continue
+            row, column, significance = star
+            distance = np.hypot(
+                catalog[:, 0] - (row0 + row),
+                catalog[:, 1] - (column0 + column),
+            )
+            # RA, Dec, magnitude and distance of the matched catalog star.
+            matched = np.full(4, np.nan)
+            if len(distance) and distance.min() <= CATALOG_MATCH_RADIUS:
+                nearest = np.argmin(distance)
+                matched = (*catalog[nearest, 2:], distance[nearest])
+            science.append(rate)
+            quality.append(bad_pixel[window])
+            background.append(sky_background(rate, bad, row, column))
+            table.append(
+                (
+                    roi,
+                    row0,
+                    column0,
+                    row0 + row,
+                    column0 + column,
+                    min(row, column, size - 1 - row, size - 1 - column),
+                    significance,
+                    *matched,
+                )
+            )
+        if not table:
+            return []
+
+        field_science = fits.CompImageHDU(
+            np.asarray(science), name="FIELD_SCIENCE"
+        )
+        field_science.header["UNIT"] = "ct / s"
+        field_quality = fits.CompImageHDU(
+            np.asarray(quality), name="FIELD_QUALITY"
+        )
+        field_background = fits.CompImageHDU(
+            np.asarray(background), name="FIELD_BACKGROUND"
+        )
+        field_background.header["UNIT"] = "ct / s"
+        # Name, format and unit of each FIELD_TABLE column, in the order of
+        # the rows above.
+        columns = [
+            ("ROI", "K", None),
+            ("ROISTRTY", "K", "pix"),
+            ("ROISTRTX", "K", "pix"),
+            ("STARROW", "D", "pix"),
+            ("STARCOL", "D", "pix"),
+            ("EDGEDIST", "D", "pix"),
+            ("DETSIG", "D", None),
+            ("CATRA", "D", "deg"),
+            ("CATDEC", "D", "deg"),
+            ("CATMAG", "D", None),
+            ("CATDIST", "D", "pix"),
+        ]
+        field_table = fits.BinTableHDU.from_columns(
+            [
+                fits.Column(name=name, format=form, unit=unit, array=value)
+                for (name, form, unit), value in zip(columns, zip(*table))
+            ],
+            name="FIELD_TABLE",
+        )
+        field_table.header["TARGROI"] = (target_index, "ROI of the target")
+        return [field_science, field_quality, field_background, field_table]
 
     def __to_l2__(self):
         return VISDALevel2HDUList(self)

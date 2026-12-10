@@ -87,13 +87,20 @@ class DetectorSkyScene(pa.SkyScene):
         return self._flux
 
 
+def full_reference_image(reference, name):
+    """Full-detector (2048 x 2048) pandoraref image ``name`` (``bias``,
+    ``bad_pixel``, ...), without units; scalars fill the detector."""
+    ref = getattr(reference, f"get_{name}")()
+    if isinstance(ref, u.Quantity):
+        ref = ref.value
+    if isinstance(ref, (int, float)):
+        ref = np.ones((2048, 2048)) * ref
+    return ref
+
+
 class ProcessingMixins:
     def _get_reference_detector_image(self, name):
-        ref = getattr(self.reference, f"get_{name}")()
-        if isinstance(ref, u.Quantity):
-            ref = ref.value
-        if isinstance(ref, (int, float)):
-            ref = np.ones((2048, 2048)) * ref
+        ref = full_reference_image(self.reference, name)
         if hasattr(self, "panel_row"):
             # value = np.asarray(
             #     [ref[r, :][:, c] for r, c in zip(self.star_row, self.star_column)]
@@ -653,7 +660,10 @@ class ProcessingMixins:
         new._update_astrometry_extension()
         new._update_catalog_params()
 
+        field_hdus = []
         if "VISDALevel1HDUList" in new.__class__.__name__:
+            # Field ROIs with a star are kept in FIELD_* extensions.
+            field_hdus = new.field_hdus(new._central_target_index)
             new = new.split_target()
             new.pop("STAR_TABLE")
             new[0].header["ROISTRTX"] = (
@@ -693,6 +703,8 @@ class ProcessingMixins:
 
         new._append_aperture_extension()
         new._append_background()
+        for hdu in field_hdus:
+            new.append(hdu)
         if "NIRDALevel1HDUList" in new.__class__.__name__:
             new._replace_temporal_outliers()
         new._inspect_file()
