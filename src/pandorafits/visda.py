@@ -16,6 +16,7 @@ from .fits import PandoraHDUList
 from .io import register_hdulist
 from .report import ReportMixins
 from .reshape import array_to_panels, panels_to_array, panels_to_cube
+from .utils import grow_mask
 
 # from .scene import get_VISDA_scene, get_VISDAFFI_scene
 
@@ -41,6 +42,8 @@ MASK_BAD_BEYOND = 9.0
 CENTROID_RADIUS = 12.0
 # Distance [pix] from the predicted position searched for the star.
 SEARCH_RADIUS = 15.0
+# Pixels added around the APERTURE target pixels for FLUX_A.
+APERTURE_GROW = 2
 
 
 def circle_weights(shape, row, column, radius):
@@ -124,13 +127,6 @@ def locate_star(image, row, column, search_radius=SEARCH_RADIUS):
     )
     star_rows, star_columns = windowed_centroids(image[None], *peak)
     return float(star_rows[0]), float(star_columns[0])
-
-
-def grow_mask_square(mask):
-    """`mask` with the 8 neighbors of each masked pixel."""
-    padded = np.pad(mask, 1)
-    windows = np.lib.stride_tricks.sliding_window_view(padded, (3, 3))
-    return windows.any(axis=(2, 3))
 
 
 @register_hdulist(
@@ -573,7 +569,10 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
         are centered on the median of its per-frame centroids
         (`windowed_centroids`). Each radius gives two fluxes: ``r`` leaves
         out QUALITY-flagged pixels farther than ``MASK_BAD_BEYOND`` from the
-        star, with their 8 neighbors; ``u`` keeps every pixel.
+        star, with their 8 neighbors; ``u`` keeps every pixel. ``a`` is the
+        flux in the APERTURE target pixels (`aperture`, from the scene
+        model) grown by ``APERTURE_GROW`` pixels, every pixel kept; NaN if
+        that aperture is empty.
 
         Parameters
         ----------
@@ -583,8 +582,9 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
         Returns
         -------
         dict
-            ``flux_r<radius>`` and ``flux_u<radius>`` per frame [ct/s];
-            ``row`` and ``column``, the detector position of the circles.
+            ``flux_r<radius>``, ``flux_u<radius>`` and ``flux_a`` per frame
+            [ct/s]; ``row`` and ``column``, the detector position of the
+            circles; ``aperture_pixels``, the size of the ``a`` aperture.
         """
         hdr = self[0].header
         cube = (
@@ -614,7 +614,7 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
             np.where(far_from(*star), 0.0, cube), *star
         )
         row, column = np.median(rows), np.median(columns)
-        usable = ~grow_mask_square(far_from(row, column))
+        usable = ~grow_mask(far_from(row, column), diagonal=True)
         photometry = {}
         for radius in radii:
             weights = circle_weights(shape, row, column, radius)
@@ -622,6 +622,13 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
                 axis=(1, 2)
             )
             photometry[f"flux_u{radius}"] = (cube * weights).sum(axis=(1, 2))
+        aperture = grow_mask(self.aperture, APERTURE_GROW)
+        photometry["flux_a"] = (
+            cube[:, aperture].sum(axis=1)
+            if aperture.any()
+            else np.full(len(cube), np.nan)
+        )
+        photometry["aperture_pixels"] = int(aperture.sum())
         photometry["row"] = hdr["ROISTRTY"] + row
         photometry["column"] = hdr["ROISTRTX"] + column
         return photometry

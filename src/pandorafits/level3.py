@@ -14,7 +14,7 @@ from . import FORMATSDIR, __version__
 from .fits import PandoraHDUList
 from .io import register_hdulist
 from .nirda import BOX_WIDTH
-from .visda import MASK_BAD_BEYOND
+from .visda import APERTURE_GROW, MASK_BAD_BEYOND
 
 __all__ = ["Level3HDUList"]
 
@@ -107,7 +107,8 @@ def nirda_spectra_hdus(hdulist, box_width=BOX_WIDTH):
 
 def visda_flux_hdu(hdulist):
     """VISDA_FLUX: the target's flux per frame in circles, with (``R``) and
-    without (``U``) the far bad pixels, of a VISDA Level 2 file
+    without (``U``) the far bad pixels, and in the grown scene aperture
+    (``A``), of a VISDA Level 2 file
     (`VISDALevel2HDUList.aperture_photometry`)."""
     photometry = hdulist.aperture_photometry()
     columns = [
@@ -129,6 +130,14 @@ def visda_flux_hdu(hdulist):
     hdu.header["MASKDIST"] = (
         MASK_BAD_BEYOND,
         "[pix] R circles leave out bad pixels beyond",
+    )
+    hdu.header["APERGROW"] = (
+        APERTURE_GROW,
+        "[pix] A: APERTURE target pixels grown by",
+    )
+    hdu.header["APERPIX"] = (
+        photometry["aperture_pixels"],
+        "pixels in the A aperture",
     )
     return hdu
 

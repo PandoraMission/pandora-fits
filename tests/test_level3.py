@@ -19,6 +19,7 @@ from pandorafits.nirda import (
     NIRDALevel1HDUList,
     NIRDALevel2HDUList,
 )
+from pandorafits.utils import grow_mask
 from pandorafits.visda import VISDALevel2HDUList
 
 JD0 = 2461300.0
@@ -90,17 +91,24 @@ def nirda_hdus(nframes, seed=0):
 # Synthetic VISDA region: a Gaussian star that jitters, a sky level that
 # changes from frame to frame, and two hot pixels flagged in QUALITY, one
 # near the star (kept by every circle) and one 11.4 pixels from it (left
-# out of the R circles with its neighbors).
+# out of the R circles with its neighbors). The scene APERTURE marks the
+# target within 8 pixels of the star.
 VISDA_SIZE = 50
 STAR = (24.3, 25.6)
 STAR_FLUX = 1.0e5
 STAR_SIGMA = 2.0
 HOT_FLUX = 500.0
 NEAR_HOT, FAR_HOT = (27, 25), (24, 37)
+APERTURE_RADIUS = 8
+
+
+def visda_target_pixels():
+    rows, columns = np.mgrid[:VISDA_SIZE, :VISDA_SIZE]
+    return np.hypot(rows - STAR[0], columns - STAR[1]) <= APERTURE_RADIUS
 
 
 def visda_hdus(nframes, seed=0):
-    """SCIENCE, QUALITY and BACKGROUND extensions."""
+    """SCIENCE, QUALITY, APERTURE and BACKGROUND extensions."""
     rng = np.random.default_rng(seed)
     rows, columns = np.mgrid[:VISDA_SIZE, :VISDA_SIZE]
     star_rows = STAR[0] + rng.normal(0, 0.05, nframes)
@@ -120,9 +128,11 @@ def visda_hdus(nframes, seed=0):
     for pixel in (NEAR_HOT, FAR_HOT):
         science[:, pixel[0], pixel[1]] += HOT_FLUX
         quality[pixel] = 1
+    aperture = np.where(visda_target_pixels(), 2, 0).astype(np.int16)
     return [
         fits.ImageHDU(science, name="SCIENCE"),
         fits.ImageHDU(quality, name="QUALITY"),
+        fits.ImageHDU(aperture, name="APERTURE"),
         fits.ImageHDU(background, name="BACKGROUND"),
     ]
 
@@ -240,6 +250,7 @@ def test_visda_flux(tmp_path):
         "FLUX_U12",
         "FLUX_R15",
         "FLUX_U15",
+        "FLUX_A",
     ]
     assert len(flux) == 20
     assert abs(table.header["STARROW"] - ROW0 - STAR[0]) < 0.05
@@ -254,6 +265,18 @@ def test_visda_flux(tmp_path):
             HOT_FLUX,
             atol=15,
         )
+    # The grown scene aperture reaches 10 pixels: the star and the near hot
+    # pixel.
+    assert table.header["APERPIX"] == grow_mask(visda_target_pixels(), 2).sum()
+    assert np.allclose(flux["FLUX_A"], STAR_FLUX + HOT_FLUX, rtol=1e-3)
+
+
+def test_visda_flux_without_scene_aperture():
+    visda = level2("VISDA", 0, 5, 10.0)
+    visda["APERTURE"].data[:] = 0
+    photometry = visda.aperture_photometry()
+    assert photometry["aperture_pixels"] == 0
+    assert np.isnan(photometry["flux_a"]).all()
 
 
 def test_incomplete_observation(tmp_path):

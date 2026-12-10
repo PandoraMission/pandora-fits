@@ -105,6 +105,26 @@ class CircularMeanAggregate:
         return math.degrees(math.atan2(self.sin_sum, self.cos_sum)) % 360
 
 
+def grow_mask(mask, iterations=1, diagonal=False):
+    """`mask` grown by ``iterations`` pixels: each pass adds the four
+    neighbors of every masked pixel, or all eight with ``diagonal``."""
+    grown = np.asarray(mask, bool)
+    for _ in range(iterations):
+        padded = np.pad(grown, 1)
+        if diagonal:
+            windows = np.lib.stride_tricks.sliding_window_view(padded, (3, 3))
+            grown = windows.any(axis=(2, 3))
+        else:
+            grown = (
+                padded[1:-1, 1:-1]
+                | padded[:-2, 1:-1]
+                | padded[2:, 1:-1]
+                | padded[1:-1, :-2]
+                | padded[1:-1, 2:]
+            )
+    return grown
+
+
 def split_path(path):
     """File name and directory of a path, the directory with "/" separators.
 

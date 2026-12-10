@@ -13,7 +13,7 @@ from .fits import PandoraHDUList
 from .io import register_hdulist
 
 # from .scene import get_NIRDA_scene
-from .utils import convert_time
+from .utils import convert_time, grow_mask
 
 __all__ = [
     "NIRDALevel0HDUList",
@@ -260,16 +260,6 @@ MAX_FILLED_FRACTION = 0.6
 NOISY_PIXEL_THRESHOLD = 5.0
 # Wavelengths [um] of the rows used to fit the trace.
 TRACE_BAND = (0.9, 1.6)
-
-
-def grow_mask(mask):
-    """`mask` with the four neighbors of each masked pixel."""
-    grown = mask.copy()
-    grown[1:] |= mask[:-1]
-    grown[:-1] |= mask[1:]
-    grown[:, 1:] |= mask[:, :-1]
-    grown[:, :-1] |= mask[:, 1:]
-    return grown
 
 
 def noisy_pixels(image, threshold=NOISY_PIXEL_THRESHOLD):

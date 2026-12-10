@@ -10,6 +10,7 @@ from pandorafits.utils import (
     CircularMeanAggregate,
     circular_mean_deg,
     circular_median_deg,
+    grow_mask,
     wrap_deg,
 )
 
@@ -61,3 +62,18 @@ def test_circular_mean_sql_aggregate():
         "SELECT CIRCULAR_AVG(roll) FROM attitude WHERE roll IS NULL"
     ).fetchone()[0]
     assert empty is None
+
+
+def test_grow_mask():
+    mask = np.zeros((9, 9), bool)
+    mask[4, 4] = True
+    # Four neighbors per pass: a diamond; eight: a square.
+    assert grow_mask(mask).sum() == 5
+    assert grow_mask(mask, 2).sum() == 13
+    assert grow_mask(mask, diagonal=True).sum() == 9
+    assert grow_mask(mask, 2, diagonal=True).sum() == 25
+    assert not grow_mask(mask, 2)[2, 2]
+    # Growth stops at the edges.
+    edge = np.zeros((3, 3), bool)
+    edge[0, 0] = True
+    assert grow_mask(edge, diagonal=True).sum() == 4
