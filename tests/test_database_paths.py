@@ -3,6 +3,7 @@ from pathlib import Path
 
 # Third-party
 import numpy as np
+import pytest
 from astropy.io import fits
 
 # First-party/Local
@@ -40,6 +41,17 @@ def test_level0_entry_stores_name_and_directory(tmp_path):
             ("CRSOFTV", "v3.06"),
             ("FRMTIME", 237),
             ("FRMSTOT", 100),
+            ("EXPOSRES", 1),
+            ("INTEGRTS", 1),
+            ("GRPS", 1),
+            ("READS", 2),
+            ("GRPSAVGD", 0),
+            ("RESETS1", 1),
+            ("RESETS2", 1),
+            ("DROPS1", 0),
+            ("DROPS2", 0),
+            ("DROPS3", 0),
+            ("FRMSACQ", 2),
             ("ROISIZEX", 4),
             ("ROISIZEY", 3),
             ("ROISTRTX", 1737),
@@ -59,6 +71,9 @@ def test_level0_entry_stores_name_and_directory(tmp_path):
     entry = get_entry(str(path))
     assert entry[0] == entry[1] == path.name
     assert entry[2] == entry[3] == folder.as_posix()
+    # NIRDA exptime runs to the end of the last read (a reset frame and
+    # two reads), not over the planned FRMSTOT frames.
+    assert entry[10] == pytest.approx(3 * 0.237)
 
 
 def test_banned_files_and_folders(tmp_path, monkeypatch):

@@ -68,7 +68,15 @@ def get_entry(filename, checksums=False):
             hdr = hdulist[0].read_header()
             time = convert_time(hdr["CORSTIME"], hdr["FINETIME"])
             hdr1 = hdulist[1].read_header()
-            exptime = get_exposure_time(hdr).value
+            if hdr["INSTRMNT"] == "NIRDA":
+                # Imported here: nirda imports the databases.
+                from ..nirda import get_nirda_acquired_duration
+
+                exptime = get_nirda_acquired_duration(
+                    hdr, hdr1["NAXIS3"] if "NAXIS3" in hdr1 else None
+                )
+            else:
+                exptime = get_exposure_time(hdr).value
 
             # elif "EXPTIMEU" in hdr:
             #     if "NAXIS3" in hdr1:
@@ -303,114 +311,154 @@ class Level0DataBase(DataBaseMixins):
     #     """
     #     self.conn.execute(sql)
 
+    def _update_start(self):
+        """Pair the NIRDA and VISDA files of each observation.
+
+        A NIRDA file belongs to the VISDA file of the same target whose time
+        span (``jd`` to ``jd + exptime``) overlaps its own the most; NIRDA
+        can start up to ~17 min earlier. Both get ``start``, the VISDA
+        ``jd``. A file without a partner is an incomplete observation, whose
+        ``start`` is its own ``jd``. Several NIRDA files (repeat downlinks)
+        can share one VISDA file.
+        """
+        sql = f"""
+            UPDATE {self.table_name} AS n
+            SET start = COALESCE(
+                (
+                    SELECT v.jd
+                    FROM (
+                        SELECT
+                            jd,
+                            MIN(
+                                n.jd + n.exptime / 86400.0,
+                                jd + exptime / 86400.0
+                            ) - MAX(n.jd, jd) AS overlap
+                        FROM {self.table_name}
+                        WHERE instrmnt = 'VISDA'
+                        AND targ_id = n.targ_id
+                    ) AS v
+                    WHERE v.overlap > 0
+                    ORDER BY v.overlap DESC, v.jd
+                    LIMIT 1
+                ),
+                n.jd
+            )
+            WHERE n.instrmnt = 'NIRDA';
+            """
+        self.conn.execute(sql)
+        self.conn.execute(
+            f"UPDATE {self.table_name} SET start = jd "
+            "WHERE instrmnt != 'NIRDA';"
+        )
+        self.conn.commit()
+        unpaired = self.conn.execute(
+            f"""SELECT COUNT(*) FROM {self.table_name}
+            WHERE instrmnt = 'NIRDA' AND start = jd"""
+        ).fetchone()[0]
+        logger.info(f"Paired observations; {unpaired} NIRDA files unpaired.")
+
     def _update_target(self):
+        """Target coordinates of NIRDA files, whose headers lack them.
+
+        Copied from the paired VISDA file, or for an unpaired file from the
+        VISDA file of the same target nearest in time.
+        """
         sql = f"""
         UPDATE {self.table_name} AS n
-        SET
-            targ_ra = (
-                SELECT v.targ_ra
-                FROM {self.table_name} AS v
-                WHERE v.instrmnt = 'VISDA'
-                AND v.targ_id = n.targ_id
-                AND v.jd BETWEEN n.jd - 0.001 AND n.jd + 0.001
-                AND v.targ_ra IS NOT NULL
-                AND v.targ_dec IS NOT NULL
-                ORDER BY v.jd ASC
-                LIMIT 1
-            ),
-            targ_dec = (
-                SELECT v.targ_dec
-                FROM {self.table_name} AS v
-                WHERE v.instrmnt = 'VISDA'
-                AND v.targ_id = n.targ_id
-                AND v.jd BETWEEN n.jd - 0.001 AND n.jd + 0.001
-                AND v.targ_ra IS NOT NULL
-                AND v.targ_dec IS NOT NULL
-                ORDER BY v.jd ASC
-                LIMIT 1
-            )
+        SET (targ_ra, targ_dec) = (
+            SELECT v.targ_ra, v.targ_dec
+            FROM (
+                SELECT targ_ra, targ_dec, ABS(jd - n.start) AS distance
+                FROM {self.table_name}
+                WHERE instrmnt = 'VISDA'
+                AND targ_id = n.targ_id
+                AND targ_ra IS NOT NULL
+                AND targ_dec IS NOT NULL
+            ) AS v
+            ORDER BY v.distance
+            LIMIT 1
+        )
         WHERE n.instrmnt = 'NIRDA'
         AND (
             n.targ_ra IS NULL OR n.targ_ra != n.targ_ra
             OR n.targ_dec IS NULL OR n.targ_dec != n.targ_dec
         );
         """
-        logger.info("Filling in nan targets with recent VISDA data.")
+        logger.info("Filling in NIRDA targets from VISDA files.")
         self.conn.execute(sql)
         self.conn.commit()
 
-    def _update_start(self):
-        # sql = f"""
-        # UPDATE {self.table_name} AS p1
-        # SET start = MIN(p1.jd, p2.jd)
-        # FROM {self.table_name} AS p2
-        # WHERE p1.instrmnt != p2.instrmnt
-        # AND p1.targ_id = p2.targ_id
-        # AND p2.jd BETWEEN p1.jd - 0.001 AND p1.jd + 0.001;
-        # """
+    def _update_pointing(self, max_gap=1.0):
+        """Executed pointing (RA, Dec, roll) of every file.
 
-        sql = f"""
-            WITH pairs AS (
-                SELECT
-                    v.rowid AS visda_rowid,
-                    n.rowid AS nirda_rowid,
-                    v.jd AS visda_jd
-                FROM {self.table_name} AS v
-                JOIN {self.table_name} AS n
-                ON v.targ_id = n.targ_id
-                AND n.jd BETWEEN v.jd - 0.005 AND v.jd + 0.002
-                WHERE v.instrmnt = 'VISDA'
-                AND n.instrmnt = 'NIRDA'
-            )
-            UPDATE {self.table_name}
-            SET start = (
-                SELECT visda_jd
-                FROM pairs
-                WHERE {self.table_name}.rowid IN (pairs.visda_rowid, pairs.nirda_rowid)
-                LIMIT 1
-            )
-            WHERE rowid IN (
-                SELECT visda_rowid FROM pairs
-                UNION
-                SELECT nirda_rowid FROM pairs
-            );
-            """
-        self.conn.execute(sql)
-        self.conn.commit()
+        The mean onboard attitude of the target's samples within the file's
+        own time span. Attitude comes from the VISDA files, so a file
+        without samples (an unpaired NIRDA file) takes the pointing of the
+        nearest file of the same target within ``max_gap`` days; otherwise
+        its pointing is NULL.
 
-    def _update_pointing(self):
+        Parameters
+        ----------
+        max_gap : float
+            Largest time [d] to the file whose pointing is borrowed.
+        """
         self.cur.execute(
             f"ATTACH DATABASE '{LEVEL0_DIR}/astrometry.db' AS astrometry"
         )
         # RA and roll wrap at 360 deg, so they are averaged on the circle.
         self.conn.create_aggregate("CIRCULAR_AVG", 1, CircularMeanAggregate)
-
-        # If there are nans in the targ_ra, targ_dec, fill them in with the most recent values from the SOC before the data.
-        sql = f"""WITH matched AS (
-        SELECT
-            p.rowid AS p_rowid,
-            CIRCULAR_AVG(a.ra) AS mean_ra,
-                    AVG(a.dec) AS mean_dec,
-                    CIRCULAR_AVG(a.roll) AS mean_roll
-                FROM pointings AS p
-                JOIN astrometry AS a
-                ON a.start = p.start
-                GROUP BY p.rowid
-            )
-            UPDATE pointings
-            SET
-                ra = (SELECT mean_ra FROM matched WHERE matched.p_rowid = pointings.rowid),
-                dec = (SELECT mean_dec FROM matched WHERE matched.p_rowid = pointings.rowid),
-                roll = (SELECT mean_roll FROM matched WHERE matched.p_rowid = pointings.rowid)
-            WHERE rowid IN (
-                SELECT p_rowid FROM matched
-            );"""
-
-        self.conn.execute(sql)
-
-        # logger.info("Filled in on board pointing result for exact matches.")
+        # CROSS JOIN keeps the files as the outer loop and the unary + stops
+        # an index on targ_id, so each file is a range search on the jd
+        # index of the large astrometry table.
+        self.cur.execute("DROP TABLE IF EXISTS temp.sampled")
+        self.cur.execute(
+            f"""CREATE TEMP TABLE sampled AS
+            SELECT
+                p.rowid AS p_rowid,
+                p.targ_id AS targ_id,
+                p.jd AS jd,
+                CIRCULAR_AVG(a.ra) AS ra,
+                AVG(a.dec) AS dec,
+                CIRCULAR_AVG(a.roll) AS roll
+            FROM {self.table_name} AS p
+            CROSS JOIN astrometry.astrometry AS a
+            ON +a.targ_id = p.targ_id
+            AND a.jd BETWEEN p.jd AND p.jd + p.exptime / 86400.0
+            GROUP BY p.rowid;"""
+        )
+        self.cur.execute(
+            f"""UPDATE {self.table_name} AS p
+            SET (ra, dec, roll) = (
+                SELECT s.ra, s.dec, s.roll
+                FROM (
+                    SELECT
+                        ra,
+                        dec,
+                        roll,
+                        p_rowid != p.rowid AS borrowed,
+                        ABS(jd - p.jd) AS distance
+                    FROM sampled
+                    WHERE targ_id = p.targ_id
+                ) AS s
+                WHERE s.distance <= ?
+                ORDER BY s.borrowed, s.distance
+                LIMIT 1
+            );""",
+            (max_gap,),
+        )
+        self.conn.commit()
+        sampled, missing = self.cur.execute(
+            f"""SELECT
+                (SELECT COUNT(*) FROM sampled),
+                (SELECT COUNT(*) FROM {self.table_name} WHERE ra IS NULL)"""
+        ).fetchone()
+        self.cur.execute("DROP TABLE temp.sampled")
         self.cur.execute("DETACH DATABASE astrometry;")
         self.conn.commit()
+        logger.info(
+            f"Pointing from attitude samples for {sampled} files; "
+            f"{missing} files without pointing."
+        )
 
     # def _update_roll(self):
     #     df = pd.read_sql_query(
@@ -657,13 +705,14 @@ class Level0DataBase(DataBaseMixins):
     #     self.cur.execute("DETACH DATABASE astrometry;")
 
     def _update_dpc_hash_key(self):
+        # Every key is recomputed, since the target of a NIRDA file can be
+        # filled in after its key was first made.
         self.cur = self.conn.cursor()
 
         self.cur.execute(
             """
             SELECT DISTINCT targ_id, targ_ra, targ_dec
             FROM pointings
-            WHERE dpc_hash_key IS NULL
         """
         )
 
@@ -686,8 +735,8 @@ class Level0DataBase(DataBaseMixins):
         logger.info("Filled in DPC hash keys.")
 
     def update_pointings(self):
-        self._update_target()
         self._update_start()
+        self._update_target()
         self._update_pointing()
         self._update_dpc_hash_key()
         # self._update_pointing_from_payload()

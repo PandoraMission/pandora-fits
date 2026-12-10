@@ -9,6 +9,7 @@ from pandorafits.nirda import (
     NIRDALevel0HDUList,
     NIRDALevel1HDUList,
     get_nirda_acqd_ints,
+    get_nirda_acquired_duration,
 )
 
 
@@ -137,6 +138,21 @@ def ramp_groups(rate, beta=0.0):
     signal = rate * times[:, None, None]
     measured = 10000 + signal - beta * signal**2
     return np.round(np.concatenate([measured, measured])).astype(np.uint16)
+
+
+def test_acquired_duration_counts_complete_integrations():
+    header = flight_level0(np.zeros((4, 2, 2), np.uint16))[0].header
+    # Each integration: a reset (253 frames for the first, then 1), 1
+    # drop, 4 reads, 16 drops and 4 reads.
+    end_of_reads = np.array([0, 278, 304]) * FRAME_SECONDS
+    assert get_nirda_acquired_duration(header) == pytest.approx(
+        end_of_reads[2]
+    )
+    # Truncated to one complete integration (3 averaged groups).
+    assert get_nirda_acquired_duration(header, 3) == pytest.approx(
+        end_of_reads[1]
+    )
+    assert get_nirda_acquired_duration(header, 1) == 0
 
 
 def test_difference_sample_corrects_nonlinearity():

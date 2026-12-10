@@ -27,6 +27,8 @@ Notable changes to `pandorafits`, newest version first. Every change that affect
 - Engineering and payload telemetry databases ingest every day (only one day was kept), match columns by name, update days that are re-ingested, and work on Windows. Rebuild these databases.
 - Engineering and payload `jd` is documented as TAI (the packet time scale, 37 s ahead of UTC). Level E tables carry `TIMESYS = 'TAI'`, and Level E windows convert the UTC file start to TAI (they were 37 s early).
 - Level E files are written when a telemetry column has no values in the window (it failed). Telemetry tables keep their SQL types: missing `INT` values are `TNULL`, and `pldCceVoltageMotor1/2` are `FLOAT` (they were declared `INT`).
+- Level 0 observation pairing: a NIRDA file belongs to the same-target VISDA file whose time span it overlaps most (NIRDA can start up to 17 min earlier; the fixed windows missed some pairs). NIRDA files without a partner are incomplete observations. NIRDA targets come from the paired, or else the nearest, VISDA file of the target (86 of 1016 had none). `ra`/`dec`/`roll` are the mean attitude within each file's own span, or the nearest same-target file's within a day (31 NIRDA files had none, so Level 1 failed). Hash keys are recomputed. NIRDA `exptime` counts only complete integrations. Rebuild Level 0 databases.
+- Level E windows start at the file's own start, not its observation's.
 - Level E no longer reprocesses recent files on every run (or files with bad checksums); a remade engineering file replaces its entry.
 - Chunked processing (`nchunks`, `chunk`) assigns each file to a chunk by a stable hash of its name, so chunks no longer skip or repeat files as other chunks finish.
 - `writeto` writes fresh checksums by default and sets `NEXTEND`; the Level 2 `ASTROMETRY` header no longer repeats `EXTNAME` or carries stale checksums.
@@ -38,5 +40,5 @@ Notable changes to `pandorafits`, newest version first. Every change that affect
 ### Added
 
 - Demos: `demos/01_visda_reduction.ipynb`, `02_nirda_reduction.ipynb`, `03_visit_analysis.ipynb`.
-- `utils.wrap_deg`, `circular_mean_deg`, `circular_median_deg`, `CircularMeanAggregate`; `processing.get_scene_flux`, `DetectorSkyScene`; `PandoraHDUList.exposure_windows`; `nirda.get_nirda_read_mid_times`; `utils.split_path`, `unique_by_name`; `database.BANFOLDERS`, `is_banned`; `database.mixins.ProcessingQueueMixins`, `file_chunk`.
+- `utils.wrap_deg`, `circular_mean_deg`, `circular_median_deg`, `CircularMeanAggregate`; `processing.get_scene_flux`, `DetectorSkyScene`; `PandoraHDUList.exposure_windows`; `nirda.get_nirda_read_mid_times`; `utils.split_path`, `unique_by_name`; `database.BANFOLDERS`, `is_banned`; `database.mixins.ProcessingQueueMixins`, `file_chunk`; `nirda.get_nirda_acquired_duration`.
 - Tests for the above; the dummy-file tests write to a temporary folder.

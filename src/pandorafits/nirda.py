@@ -90,6 +90,31 @@ def get_nirda_acqd_ints(hdr0, nframes=None):
     return int(acqd_ints)
 
 
+def get_nirda_acquired_duration(hdr0, nframes=None):
+    """Seconds from the start of a NIRDA file to the end of its last read.
+
+    Only complete integrations count (see `get_nirda_acqd_ints`), so a
+    truncated file is shorter than its planned ``FRMSTOT`` frames.
+
+    Parameters
+    ----------
+    hdr0 : astropy.io.fits.Header
+        Primary header.
+    nframes : int, optional
+        Number of frames in the SCIENCE data.
+
+    Returns
+    -------
+    float
+        Duration [s]; 0 without a complete integration.
+    """
+    nreads = get_nirda_acqd_ints(hdr0, nframes) * hdr0["GRPS"] * hdr0["READS"]
+    if nreads == 0:
+        return 0.0
+    last_read = get_nirda_frame_indexes_tot(hdr0)[nreads - 1]
+    return float((last_read + 1) * hdr0["FRMTIME"] / 1000)
+
+
 # Detector rows of the science windows (which start at row 959) used to find
 # the target's red filter edge: the trace rows that set its column, the red
 # plateau, and the first row searched for the edge. The spectrum's red end is

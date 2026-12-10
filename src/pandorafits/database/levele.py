@@ -151,11 +151,12 @@ class LevelEDataBase(ProcessingQueueMixins, DataBaseMixins):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         fname = os.path.basename(filename)
         self.cur.execute(
-            f"SELECT start, exptime FROM level0.pointings WHERE lvlfilename=?",
+            f"SELECT jd, exptime FROM level0.pointings WHERE lvlfilename=?",
             (fname,),
         )
+        # The file's own start (`start` is the observation's).
         start, exptime = self.cur.fetchone()
-        # Level 0 start is UTC; the telemetry databases convert it to TAI.
+        # Level 0 jd is UTC; the telemetry databases convert it to TAI.
         start = Time(start, format="jd", scale="utc")
         hdulist = get_engineering_fits(
             (start - 600 * u.s, start + (exptime + 600) * u.s)
