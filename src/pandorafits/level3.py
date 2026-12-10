@@ -1,0 +1,162 @@
+"""Level 3: one file per observation, with both detectors when available."""
+
+# Standard library
+import os
+
+# Third-party
+import astropy.units as u
+import numpy as np
+from astropy.io import fits
+from astropy.time import Time
+from pandoraref import __version__ as prversion
+
+from . import FORMATSDIR, __version__
+from .fits import PandoraHDUList
+from .io import register_hdulist
+
+__all__ = ["Level3HDUList"]
+
+# Primary cards copied from the Level 2 files: the target, its catalog
+# values and the executed pointing.
+TARGET_CARDS = [
+    "TARG_ID",
+    "TARG_RA",
+    "TARG_DEC",
+    "RA",
+    "DEC",
+    "ROLL",
+    "GAIADR3",
+    "GAIARA",
+    "GAIADEC",
+    "PARALLAX",
+    "PMRA",
+    "PMDEC",
+    "2MASSID",
+    "J_M",
+    "H_M",
+    "K_M",
+    "G_M",
+    "BP_M",
+    "RP_M",
+    "TEFF",
+    "LOGG",
+]
+
+INSTRUMENTS = ["NIRDA", "VISDA"]
+
+
+def frames_hdu(hdulist):
+    """Per-frame table of a Level 2 file: mid-exposure time, exposure time
+    and the frame's index in the file."""
+    instrument = hdulist[0].header["INSTRMNT"]
+    start, end = hdulist.exposure_windows
+    exptime = u.Quantity(hdulist.exptime).to(u.s).value
+    hdu = fits.BinTableHDU.from_columns(
+        [
+            fits.Column(
+                name="TIME",
+                format="D",
+                unit="d",
+                array=(start + (end - start) / 2).jd,
+            ),
+            fits.Column(name="EXPTIME", format="D", unit="s", array=exptime),
+            fits.Column(name="FRAME", format="K", array=np.arange(len(start))),
+        ],
+        name=f"{instrument}_FRAMES",
+    )
+    # PandoraHDUList.filename is the format file, so ask HDUList for the
+    # path the file was opened from.
+    path = fits.HDUList.filename(hdulist)
+    hdu.header["INSTRMNT"] = instrument
+    hdu.header["L2FILE"] = os.path.basename(path) if path else ""
+    hdu.header["TIMESYS"] = "UTC"
+    hdu.header["TIMEPIXR"] = 0.5
+    return hdu, start.min(), end.max()
+
+
+@register_hdulist(
+    lambda h: (
+        h
+        and (h[0].header.get("TELESCOP") == "NASA Pandora")
+        & (h[0].header.get("PFCLASS") == "Level3HDUList")
+    )
+)
+class Level3HDUList(PandoraHDUList):
+    """One observation: the NIRDA and VISDA files that were taken together.
+
+    An incomplete observation has only one of the two detectors, and only
+    that detector's extensions.
+    """
+
+    filename = FORMATSDIR + "level3/level3.xlsx"
+    level = 3
+
+    @classmethod
+    def from_level2(cls, *hdulists):
+        """Level 3 file from the Level 2 files of one observation.
+
+        Parameters
+        ----------
+        *hdulists : PandoraHDUList or None
+            At most one NIRDA and one VISDA Level 2 file of the same target.
+            None entries are ignored.
+
+        Returns
+        -------
+        Level3HDUList
+        """
+        by_instrument = {}
+        for hdulist in hdulists:
+            if hdulist is None:
+                continue
+            if getattr(hdulist, "level", None) != 2:
+                raise ValueError("Level 3 is made from Level 2 files.")
+            instrument = hdulist[0].header["INSTRMNT"]
+            if instrument in by_instrument:
+                raise ValueError(
+                    f"Two {instrument} files given; an observation has one "
+                    "file per detector."
+                )
+            by_instrument[instrument] = hdulist
+        if not by_instrument:
+            raise ValueError("No Level 2 file given.")
+        targets = {h[0].header["TARG_ID"] for h in by_instrument.values()}
+        if len(targets) > 1:
+            raise ValueError(f"Files of different targets: {sorted(targets)}.")
+
+        # The VISDA header holds the target coordinates and the onboard
+        # attitude; the NIRDA values are copied from VISDA files.
+        anchor = by_instrument.get("VISDA", by_instrument.get("NIRDA"))
+        primary = fits.PrimaryHDU()
+        primary.header["EXTNAME"] = "PRIMARY"
+        for key in TARGET_CARDS:
+            if key in anchor[0].header:
+                primary.header[key] = (
+                    anchor[0].header[key],
+                    anchor[0].header.comments[key],
+                )
+        primary.header["TELESCOP"] = "NASA Pandora"
+        primary.header["PFSOFTV"] = __version__
+        primary.header["PRSOFTV"] = prversion
+        primary.header["PFCLASS"] = cls.__name__
+        primary.header["PFTIME"] = (
+            Time.now().isot,
+            "Pandora DPC Processing Time",
+        )
+        hdus, begins, ends = [primary], [], []
+        for instrument in INSTRUMENTS:
+            primary.header[f"HAS{instrument}"] = instrument in by_instrument
+            if instrument in by_instrument:
+                hdu, begin, end = frames_hdu(by_instrument[instrument])
+                hdus.append(hdu)
+                begins.append(begin)
+                ends.append(end)
+        primary.header["DATE-BEG"] = min(begins).utc.isot
+        primary.header["DATE-END"] = max(ends).utc.isot
+        primary.header["NEXTEND"] = len(hdus) - 1
+        return cls(fits.HDUList(hdus))
+
+    @property
+    def instruments(self):
+        """Detectors in this observation."""
+        return [i for i in INSTRUMENTS if self[0].header.get(f"HAS{i}")]

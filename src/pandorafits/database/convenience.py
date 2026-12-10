@@ -51,6 +51,7 @@ __all__ = [
     "update_leveledatabase",
     "update_level1database",
     "update_level2database",
+    "update_level3database",
     "delete_level0database",
     "delete_leveledatabase",
     "delete_level1database",
@@ -212,6 +213,14 @@ def update_level2database() -> None:
     Creates and updates to the SQLite database file.
     """
     with Level2DataBase() as db:
+        db.crawl_and_process()
+
+
+def update_level3database() -> None:
+    """
+    Creates and updates the Level 3 database: one file per observation.
+    """
+    with Level3DataBase() as db:
         db.crawl_and_process()
 
 

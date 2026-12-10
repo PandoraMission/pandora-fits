@@ -710,6 +710,26 @@ class ProcessingMixins:
             new = new.__to_l2__()
         return new
 
+    def to_level3(self, partner=None):
+        """Level 3 file of the observation this Level 2 file belongs to.
+
+        Parameters
+        ----------
+        partner : PandoraHDUList, optional
+            Level 2 file of the other detector in the same observation.
+            Without it the observation is incomplete.
+
+        Returns
+        -------
+        Level3HDUList
+        """
+        if self.level != 2:
+            raise ValueError("Level 3 is made from Level 2 files.")
+        # Imported here: level3 imports this module through fits.
+        from .level3 import Level3HDUList
+
+        return Level3HDUList.from_level2(self, partner)
+
     # def to_level2(self, upcast=True, **kwargs):
     #     if self.level >= 2:
     #         raise ValueError("This is a Level 2 Product.")

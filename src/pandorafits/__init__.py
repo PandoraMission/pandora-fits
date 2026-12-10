@@ -231,5 +231,6 @@ ps = PandoraSpacecraft(tles_only=True)
 from .io import *  # noqa
 from .nirda import *  # noqa
 from .visda import *  # noqa
+from .level3 import *  # noqa
 
 # from .database import FileDataBase  # noqa
