@@ -142,6 +142,65 @@ def visda_flux_hdu(hdulist):
     return hdu
 
 
+def visda_field_hdus(hdulist):
+    """VISDA_FIELDS (one row per field star) and VISDA_FIELD_FLUX (circle
+    fluxes per frame, one value per field star) of a VISDA Level 2 file
+    with field ROIs (`VISDALevel2HDUList.field_photometry`); empty without
+    them."""
+    photometry = hdulist.field_photometry()
+    if photometry is None:
+        return []
+    table = hdulist["FIELD_TABLE"].data
+    fields = fits.BinTableHDU.from_columns(
+        [
+            fits.Column(name="ROI", format="K", array=table["ROI"]),
+            fits.Column(
+                name="STARROW", format="D", unit="pix", array=photometry["row"]
+            ),
+            fits.Column(
+                name="STARCOL",
+                format="D",
+                unit="pix",
+                array=photometry["column"],
+            ),
+            *[
+                fits.Column(
+                    name=name,
+                    format="D",
+                    unit=unit,
+                    array=table[name],
+                )
+                for name, unit in [
+                    ("EDGEDIST", "pix"),
+                    ("CATRA", "deg"),
+                    ("CATDEC", "deg"),
+                    ("CATMAG", None),
+                ]
+            ],
+        ],
+        name="VISDA_FIELDS",
+    )
+    n_fields = len(table)
+    flux = fits.BinTableHDU.from_columns(
+        [
+            fits.Column(
+                name=f"FLUX_{name[5:].upper()}",
+                format=f"{n_fields}D",
+                unit="ct / s",
+                array=values,
+            )
+            for name, values in photometry.items()
+            if name.startswith("flux_")
+        ],
+        name="VISDA_FIELD_FLUX",
+    )
+    flux.header["MASKDIST"] = (
+        MASK_BAD_BEYOND,
+        "[pix] R circles leave out bad pixels beyond",
+    )
+    return [fields, flux]
+
+
 @register_hdulist(
     lambda h: (
         h
@@ -154,9 +213,10 @@ class Level3HDUList(PandoraHDUList):
 
     Each detector has a FRAMES table. NIRDA also has its box spectra
     (NIRDA_FLUX, frames by rows) and their wavelengths and trace
-    (NIRDA_TRACE); VISDA has the target's aperture fluxes (VISDA_FLUX).
-    An incomplete observation has only one of the two detectors, and only
-    that detector's extensions.
+    (NIRDA_TRACE); VISDA has the target's aperture fluxes (VISDA_FLUX)
+    and, with field ROIs, the field stars (VISDA_FIELDS) and their fluxes
+    (VISDA_FIELD_FLUX). An incomplete observation has only one of the two
+    detectors, and only that detector's extensions.
     """
 
     filename = FORMATSDIR + "level3/level3.xlsx"
@@ -226,6 +286,7 @@ class Level3HDUList(PandoraHDUList):
                     hdus.extend(nirda_spectra_hdus(by_instrument[instrument]))
                 else:
                     hdus.append(visda_flux_hdu(by_instrument[instrument]))
+                    hdus.extend(visda_field_hdus(by_instrument[instrument]))
         primary.header["DATE-BEG"] = min(begins).utc.isot
         primary.header["DATE-END"] = max(ends).utc.isot
         primary.header["NEXTEND"] = len(hdus) - 1

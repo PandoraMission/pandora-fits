@@ -137,6 +137,89 @@ def visda_hdus(nframes, seed=0):
     ]
 
 
+# Synthetic field ROIs: a star in each, at (row, column, flux) in the ROI,
+# and a flagged hot pixel 11 pixels from the first star.
+FIELD_SIZE = 40
+FIELD_STARS = [(20.3, 18.7, 3.0e4), (15.5, 22.2, 1.0e4)]
+FIELD_CORNERS = [(500, 1100), (1300, 700)]
+FIELD_HOT = (20, 30)
+
+
+def field_hdus(nframes, seed=1):
+    """FIELD_SCIENCE, FIELD_QUALITY, FIELD_BACKGROUND and FIELD_TABLE."""
+    rng = np.random.default_rng(seed)
+    rows, columns = np.mgrid[:FIELD_SIZE, :FIELD_SIZE]
+    science, background = [], []
+    for row, column, flux in FIELD_STARS:
+        star = np.exp(
+            -0.5 * ((rows - row) ** 2 + (columns - column) ** 2) / 4.0
+        ) * (flux / (8 * np.pi))
+        sky = 30.0 + rng.normal(0, 1.0, nframes)
+        science.append(
+            star
+            + sky[:, None, None]
+            + rng.normal(0, 1.0, (nframes, FIELD_SIZE, FIELD_SIZE))
+        )
+        background.append(sky)
+    science = np.asarray(science)
+    quality = np.zeros((2, FIELD_SIZE, FIELD_SIZE), np.int16)
+    science[0, :, FIELD_HOT[0], FIELD_HOT[1]] += HOT_FLUX
+    quality[0][FIELD_HOT] = 1
+    # FIELD_TABLE positions are those of the Level 2 median image, here
+    # half a pixel off; the photometry refines them.
+    table = fits.BinTableHDU.from_columns(
+        [
+            fits.Column(name="ROI", format="K", array=[3, 5]),
+            fits.Column(
+                name="ROISTRTY",
+                format="K",
+                array=[r for r, _ in FIELD_CORNERS],
+            ),
+            fits.Column(
+                name="ROISTRTX",
+                format="K",
+                array=[c for _, c in FIELD_CORNERS],
+            ),
+            fits.Column(
+                name="STARROW",
+                format="D",
+                array=[
+                    r0 + row + 0.5
+                    for (r0, _), (row, _, _) in zip(FIELD_CORNERS, FIELD_STARS)
+                ],
+            ),
+            fits.Column(
+                name="STARCOL",
+                format="D",
+                array=[
+                    c0 + column - 0.5
+                    for (_, c0), (_, column, _) in zip(
+                        FIELD_CORNERS, FIELD_STARS
+                    )
+                ],
+            ),
+            *[
+                fits.Column(name=name, format="D", array=values)
+                for name, values in [
+                    ("EDGEDIST", [18.7, 15.5]),
+                    ("DETSIG", [300.0, 100.0]),
+                    ("CATRA", [100.1, np.nan]),
+                    ("CATDEC", [-5.1, np.nan]),
+                    ("CATMAG", [11.5, np.nan]),
+                    ("CATDIST", [4.0, np.nan]),
+                ]
+            ],
+        ],
+        name="FIELD_TABLE",
+    )
+    return [
+        fits.ImageHDU(science, name="FIELD_SCIENCE"),
+        fits.ImageHDU(quality, name="FIELD_QUALITY"),
+        fits.ImageHDU(np.asarray(background), name="FIELD_BACKGROUND"),
+        table,
+    ]
+
+
 def level2(instrument, start, nframes, exptime, targ_id="A", ra=100.0):
     """A small Level 2 file: frames of `exptime` seconds from `start`
     seconds after JD0, timed at mid-exposure, with the synthetic images of
@@ -269,6 +352,41 @@ def test_visda_flux(tmp_path):
     # pixel.
     assert table.header["APERPIX"] == grow_mask(visda_target_pixels(), 2).sum()
     assert np.allclose(flux["FLUX_A"], STAR_FLUX + HOT_FLUX, rtol=1e-3)
+    # Without field ROIs in Level 2, there are no field tables.
+    assert "VISDA_FIELDS" not in level3
+
+
+def test_visda_field_flux(tmp_path):
+    visda = level2("VISDA", 0, 20, 10.0)
+    for hdu in field_hdus(20):
+        visda.append(hdu)
+    path = tmp_path / "level3.fits"
+    visda.to_level3().writeto(path)
+    level3 = Level3HDUList(pf.open(path), warn=False)
+    assert [hdu.name for hdu in level3][-3:] == [
+        "VISDA_FLUX",
+        "VISDA_FIELDS",
+        "VISDA_FIELD_FLUX",
+    ]
+    fields = level3["VISDA_FIELDS"].data
+    assert list(fields["ROI"]) == [3, 5]
+    for index, ((row0, column0), (row, column, _)) in enumerate(
+        zip(FIELD_CORNERS, FIELD_STARS)
+    ):
+        assert abs(fields["STARROW"][index] - row0 - row) < 0.05
+        assert abs(fields["STARCOL"][index] - column0 - column) < 0.05
+    assert fields["CATMAG"][0] == 11.5 and np.isnan(fields["CATMAG"][1])
+    flux = level3["VISDA_FIELD_FLUX"].data
+    assert flux["FLUX_U10"].shape == (20, 2)
+    # Every circle holds its star; the hot pixel 11 pixels from the first
+    # star is in its 12 and 15 pixel U circles and left out of R.
+    stars = np.array([f for _, _, f in FIELD_STARS])
+    # Pixel noise of 1 ct/s over ~350 pixels: ~20 ct/s.
+    assert np.allclose(flux["FLUX_R10"], stars, atol=100)
+    for radius in (12, 15):
+        difference = flux[f"FLUX_U{radius}"] - flux[f"FLUX_R{radius}"]
+        assert np.allclose(difference[:, 0], HOT_FLUX, atol=15)
+        assert np.allclose(difference[:, 1], 0)
 
 
 def test_visda_flux_without_scene_aperture():

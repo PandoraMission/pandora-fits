@@ -135,6 +135,58 @@ def locate_star(image, row, column, search_radius=SEARCH_RADIUS):
     return float(star_rows[0]), float(star_columns[0])
 
 
+def circle_photometry(cube, bad, star, radii=APERTURE_RADII):
+    """Flux of a star in circles around its median position, in every
+    frame.
+
+    The star's centroid in each frame (`windowed_centroids`, starting at
+    ``star``) ignores flagged pixels farther than ``MASK_BAD_BEYOND`` from
+    it, since hot ones would pull it. The circles (`circle_weights`) are
+    centered on the median centroid. Each radius gives two fluxes: ``r``
+    leaves out flagged pixels farther than ``MASK_BAD_BEYOND`` from the
+    star, with their 8 neighbors; ``u`` keeps every pixel.
+
+    Parameters
+    ----------
+    cube : np.ndarray
+        Background-subtracted (frames, rows, columns).
+    bad : np.ndarray of bool
+        Flagged pixels (rows, columns).
+    star : tuple of float
+        Approximate row and column of the star.
+    radii : sequence of int
+        Circle radii [pix].
+
+    Returns
+    -------
+    dict
+        ``flux_r<radius>`` and ``flux_u<radius>`` per frame; ``row`` and
+        ``column``, the center of the circles in ``cube``.
+    """
+    shape = cube.shape[1:]
+    grid_rows, grid_columns = np.mgrid[: shape[0], : shape[1]]
+
+    def far_from(row, column):
+        distance = np.hypot(grid_rows - row, grid_columns - column)
+        return bad & (distance > MASK_BAD_BEYOND)
+
+    rows, columns = windowed_centroids(
+        np.where(far_from(*star), 0.0, cube), *star
+    )
+    row, column = float(np.median(rows)), float(np.median(columns))
+    usable = ~grow_mask(far_from(row, column), diagonal=True)
+    photometry = {}
+    for radius in radii:
+        weights = circle_weights(shape, row, column, radius)
+        photometry[f"flux_r{radius}"] = (cube * (weights * usable)).sum(
+            axis=(1, 2)
+        )
+        photometry[f"flux_u{radius}"] = (cube * weights).sum(axis=(1, 2))
+    photometry["row"] = row
+    photometry["column"] = column
+    return photometry
+
+
 def smooth_image(image):
     """Mean of each pixel's 5 x 5 neighborhood (zero beyond the edges)."""
     windows = np.lib.stride_tricks.sliding_window_view(
@@ -752,9 +804,10 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
         The star is found in the median of SCIENCE minus BACKGROUND near
         the VECTORS position (`locate_star`); the circles (`circle_weights`)
         are centered on the median of its per-frame centroids
-        (`windowed_centroids`). Each radius gives two fluxes: ``r`` leaves
-        out QUALITY-flagged pixels farther than ``MASK_BAD_BEYOND`` from the
-        star, with their 8 neighbors; ``u`` keeps every pixel. ``a`` is the
+        (`windowed_centroids`; `circle_photometry`). Each radius gives two
+        fluxes: ``r`` leaves out QUALITY-flagged pixels farther than
+        ``MASK_BAD_BEYOND`` from the star, with their 8 neighbors; ``u``
+        keeps every pixel. ``a`` is the
         flux in the APERTURE target pixels (`aperture`, from the scene
         model) grown by ``APERTURE_GROW`` pixels, every pixel kept; NaN if
         that aperture is empty.
@@ -788,25 +841,7 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
         bad = np.zeros(shape, bool)
         if "QUALITY" in self:
             bad = self["QUALITY"].data != 0
-        grid_rows, grid_columns = np.mgrid[: shape[0], : shape[1]]
-
-        def far_from(row, column):
-            distance = np.hypot(grid_rows - row, grid_columns - column)
-            return bad & (distance > MASK_BAD_BEYOND)
-
-        # Far bad pixels (hot ones) would pull the centroids.
-        rows, columns = windowed_centroids(
-            np.where(far_from(*star), 0.0, cube), *star
-        )
-        row, column = np.median(rows), np.median(columns)
-        usable = ~grow_mask(far_from(row, column), diagonal=True)
-        photometry = {}
-        for radius in radii:
-            weights = circle_weights(shape, row, column, radius)
-            photometry[f"flux_r{radius}"] = (cube * (weights * usable)).sum(
-                axis=(1, 2)
-            )
-            photometry[f"flux_u{radius}"] = (cube * weights).sum(axis=(1, 2))
+        photometry = circle_photometry(cube, bad, star, radii)
         aperture = grow_mask(self.aperture, APERTURE_GROW)
         photometry["flux_a"] = (
             cube[:, aperture].sum(axis=1)
@@ -814,9 +849,51 @@ class VISDALevel2HDUList(VISDALevel1HDUList):
             else np.full(len(cube), np.nan)
         )
         photometry["aperture_pixels"] = int(aperture.sum())
-        photometry["row"] = hdr["ROISTRTY"] + row
-        photometry["column"] = hdr["ROISTRTX"] + column
+        photometry["row"] += hdr["ROISTRTY"]
+        photometry["column"] += hdr["ROISTRTX"]
         return photometry
+
+    def field_photometry(self, radii=APERTURE_RADII):
+        """Flux of each field star (FIELD_TABLE) in circles around its
+        median position, in every frame, measured like the target's
+        circles (`circle_photometry` on FIELD_SCIENCE minus
+        FIELD_BACKGROUND, starting at the FIELD_TABLE position).
+
+        Parameters
+        ----------
+        radii : sequence of int
+            Circle radii [pix].
+
+        Returns
+        -------
+        dict or None
+            ``flux_r<radius>`` and ``flux_u<radius>`` (frames, field ROIs)
+            [ct/s]; ``row`` and ``column``, the detector position of each
+            ROI's circles; None without field ROIs.
+        """
+        if "FIELD_TABLE" not in self:
+            return None
+        table = self["FIELD_TABLE"].data
+        cubes = (
+            self["FIELD_SCIENCE"].data.astype(float)
+            - self["FIELD_BACKGROUND"].data[:, :, None, None]
+        )
+        measured = []
+        for cube, quality, entry in zip(
+            cubes, self["FIELD_QUALITY"].data, table
+        ):
+            star = (
+                entry["STARROW"] - entry["ROISTRTY"],
+                entry["STARCOL"] - entry["ROISTRTX"],
+            )
+            photometry = circle_photometry(cube, quality != 0, star, radii)
+            photometry["row"] += entry["ROISTRTY"]
+            photometry["column"] += entry["ROISTRTX"]
+            measured.append(photometry)
+        return {
+            key: np.stack([m[key] for m in measured], axis=-1)
+            for key in measured[0]
+        }
 
 
 @register_hdulist(
