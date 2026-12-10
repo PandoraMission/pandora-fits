@@ -8,12 +8,12 @@ import astropy.units as u
 import numpy as np
 from astropy.io import fits
 from astropy.time import Time
+from pandorapsf import __version__ as ppversion
 from pandoraref import __version__ as prversion
 
 from . import FORMATSDIR, __version__
 from .fits import PandoraHDUList
 from .io import register_hdulist
-from .nirda import BOX_WIDTH
 from .visda import APERTURE_GROW, CORE_RADII, MASK_BAD_BEYOND
 
 __all__ = ["Level3HDUList"]
@@ -241,13 +241,23 @@ def visda_frame_columns(hdulist, photometry):
     return columns, cards
 
 
-def nirda_spectra_hdus(spectra, box_width=BOX_WIDTH):
-    """NIRDA_FLUX (box flux per frame and row) and NIRDA_TRACE (wavelength,
-    trace column and filled fraction per row) from
-    `NIRDALevel2HDUList.extract_spectra`."""
+def nirda_spectra_hdus(spectra):
+    """NIRDA_FLUX (lobe-aperture flux per frame and row) and NIRDA_TRACE
+    (wavelength, trace column, aperture width and filled fraction per row)
+    from `NIRDALevel2HDUList.extract_spectra` with the lobe aperture."""
+    if spectra["aperture"] != "lobes":
+        raise ValueError("Level 3 spectra use the lobe aperture.")
     flux = fits.ImageHDU(spectra["flux"], name="NIRDA_FLUX")
-    flux.header["UNIT"] = ("ct / s", "box flux per frame and row")
-    flux.header["BOXWIDTH"] = (box_width, "[pix] box width")
+    flux.header["UNIT"] = ("ct / s", "aperture flux per frame and row")
+    flux.header["APERTURE"] = ("LOBES", "box keeping both PSF lobes")
+    flux.header["LOBEDT"] = (
+        spectra["lobe_dt"],
+        "[K] mirror dT of the aperture",
+    )
+    flux.header["LOBEMARG"] = (
+        spectra["lobe_margin"],
+        "lobe widths kept beyond each lobe",
+    )
     trace = fits.BinTableHDU.from_columns(
         [
             fits.Column(
@@ -261,6 +271,12 @@ def nirda_spectra_hdus(spectra, box_width=BOX_WIDTH):
             ),
             fits.Column(
                 name="COLUMN", format="D", unit="pix", array=spectra["column"]
+            ),
+            fits.Column(
+                name="APWIDTH",
+                format="D",
+                unit="pix",
+                array=spectra["aperture_width"],
             ),
             fits.Column(name="FILLED", format="D", array=spectra["filled"]),
         ],
@@ -405,8 +421,9 @@ class Level3HDUList(PandoraHDUList):
     predicted target position (NIRDA also the spectrum's shift along the
     rows; VISDA also the PSF elongation, skew, core and captured fractions
     and the flux on the ROI edge). NIRDA also
-    has its box spectra (NIRDA_FLUX, frames by rows) and their wavelengths
-    and trace (NIRDA_TRACE); VISDA has the target's aperture fluxes
+    has its spectra in an aperture that keeps both PSF lobes (NIRDA_FLUX,
+    frames by rows) and their wavelengths, trace and aperture widths
+    (NIRDA_TRACE); VISDA has the target's aperture fluxes
     (VISDA_FLUX), its 33 x 33 pixel stamp per frame (VISDA_STAMP, with
     VISDA_STAMP_QUALITY) and, with field ROIs, the field stars (VISDA_FIELDS) and
     their fluxes and shapes per frame (VISDA_FIELD_FLUX). An incomplete
@@ -464,6 +481,7 @@ class Level3HDUList(PandoraHDUList):
         primary.header["TELESCOP"] = "NASA Pandora"
         primary.header["PFSOFTV"] = __version__
         primary.header["PRSOFTV"] = prversion
+        primary.header["PPSOFTV"] = ppversion
         primary.header["PFCLASS"] = cls.__name__
         primary.header["PFTIME"] = (
             Time.now().isot,
@@ -475,9 +493,9 @@ class Level3HDUList(PandoraHDUList):
             if instrument in by_instrument:
                 hdulist = by_instrument[instrument]
                 if instrument == "NIRDA":
-                    spectra = hdulist.extract_spectra(BOX_WIDTH)
+                    spectra = hdulist.extract_spectra()
                     columns, cards = nirda_frame_columns(hdulist, spectra)
-                    extensions = nirda_spectra_hdus(spectra, BOX_WIDTH)
+                    extensions = nirda_spectra_hdus(spectra)
                 else:
                     photometry = hdulist.aperture_photometry()
                     columns, cards = visda_frame_columns(hdulist, photometry)

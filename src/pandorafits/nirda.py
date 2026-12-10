@@ -7,6 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from astropy.io import fits
 from astropy.time import Time
+from pandorapsf.lobes import lobe_aperture_width, lobe_reference
 
 from . import FORMATSDIR, NIRDAPRF, NIRDAReference, logger
 from .fits import PandoraHDUList
@@ -245,10 +246,14 @@ def running_median(cube, frames):
 # =============================================================================
 # Spectral extraction
 # =============================================================================
-# Box width [columns]: the width that holds both PSF lobes at 0.95 um (8
-# columns at 1.55 um), so jitter moves little flux across its edges. On
-# TOI-500b, band fluxes from an 8-column box scatter 2 to 3 times more.
+# Box width [columns] of the fixed-box option, of the box that locates the
+# trace, and of rows without a wavelength: the width that holds both PSF
+# lobes at 0.95 um. On TOI-500b, band fluxes from an 8-column box scatter 2
+# to 3 times more.
 BOX_WIDTH = 12.0
+# Lobe aperture: lobe widths kept beyond each lobe center (pandorapsf
+# `lobe_aperture_width`, at the in-flight 99th percentile of mirror dT).
+LOBE_MARGIN = 3.0
 # Half width of the centroid window [columns].
 CENTROID_HALF_WIDTH = 6
 # Half width [columns] and smoothing [rows] of the spatial profile.
@@ -346,8 +351,8 @@ def trace_center(
 
 
 def box_weights(center, width, n_columns):
-    """Box aperture ``width`` columns wide around ``center`` (per row), with
-    fractional edge pixels.
+    """Box aperture ``width`` columns wide (one value, or one per row)
+    around ``center`` (per row), with fractional edge pixels.
 
     Returns
     -------
@@ -355,9 +360,40 @@ def box_weights(center, width, n_columns):
         (rows, columns), between 0 and 1.
     """
     columns = np.arange(n_columns)
+    width = np.reshape(width, (-1, 1))
     return np.clip(
         width / 2 + 0.5 - np.abs(columns[None, :] - center[:, None]), 0, 1
     )
+
+
+def lobe_widths(wavelength, dt=None, margin=LOBE_MARGIN, fallback=BOX_WIDTH):
+    """Width per row [columns] of a box that keeps both PSF lobes
+    (pandorapsf `lobe_aperture_width`). It depends only on wavelength, so
+    every file at a wavelength gets the same aperture.
+
+    Parameters
+    ----------
+    wavelength : np.ndarray
+        Wavelength per row [um]. Rows without one take the width at the
+        nearest row with one; without any, every row is `fallback` wide.
+    dt : float, optional
+        Mirror temperature difference [K]; default the in-flight 99th
+        percentile.
+    margin : float
+        Lobe widths kept beyond each lobe center.
+    fallback : float
+
+    Returns
+    -------
+    np.ndarray
+    """
+    wavelength = np.asarray(wavelength, float)
+    finite = np.isfinite(wavelength)
+    if not finite.any():
+        return np.full(len(wavelength), float(fallback))
+    rows = np.arange(len(wavelength))
+    filled = np.interp(rows, rows[finite], wavelength[finite])
+    return lobe_aperture_width(filled, dt, margin).to_value(u.pix)
 
 
 def spatial_profile(
@@ -1134,11 +1170,22 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
     filename = FORMATSDIR + "nirda/level2_nirda.xlsx"
     level = 2
 
-    def extract_spectra(self, box_width=BOX_WIDTH):
+    def extract_spectra(
+        self,
+        aperture="lobes",
+        box_width=BOX_WIDTH,
+        lobe_dt=None,
+        lobe_margin=LOBE_MARGIN,
+    ):
         """Box spectrum of the target in every frame.
 
-        SCIENCE minus BACKGROUND is summed over a box ``box_width`` columns
-        wide, with fractional edges, centered on the trace in each row. The
+        SCIENCE minus BACKGROUND is summed over a box with fractional
+        edges, centered on the trace in each row. With ``aperture="lobes"``
+        the box width follows wavelength and keeps both PSF lobes
+        (`lobe_widths`: the lobe separation plus ``lobe_margin`` lobe widths
+        beyond each lobe center at mirror dT ``lobe_dt``, 12.2 columns at
+        0.95 um and 8.4 at 1.55 um at the default dT); with
+        ``aperture="box"`` it is ``box_width`` columns wide. The
         trace is a quadratic fit to the flux-weighted centroids of the
         median image (`trace_center`) over the rows between 0.9 and 1.6 um
         with at least a fifth of their median flux, near the column found
@@ -1157,19 +1204,28 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
 
         Parameters
         ----------
+        aperture : {"lobes", "box"}
         box_width : float
-            Box width [columns].
+            Width of the fixed box [columns], also used to locate the trace
+            and for every row when no row has a wavelength.
+        lobe_dt : float, optional
+            Mirror temperature difference of the lobe aperture [K]; default
+            the in-flight 99th percentile (2.7 K).
+        lobe_margin : float
 
         Returns
         -------
         dict
             ``flux`` (frames, rows) [ct/s]; per row, ``row`` (detector
             row), ``wavelength`` [um] (WAVELENGTH_SOLUTION), ``column``
-            (trace center, detector column) and ``filled`` (fraction of the
-            box flux in filled pixels); per frame, ``centroid_column``
-            (detector column), ``row_shift`` [rows] and ``width``
-            [columns].
+            (trace center, detector column), ``aperture_width`` [columns]
+            and ``filled`` (fraction of the box flux in filled pixels); per
+            frame, ``centroid_column`` (detector column), ``row_shift``
+            [rows] and ``width`` [columns]; and the settings ``aperture``,
+            ``lobe_dt`` [K] and ``lobe_margin``.
         """
+        if aperture not in ("lobes", "box"):
+            raise ValueError(f"Unknown aperture `{aperture}`.")
         hdr = self[0].header
         image = (
             self["SCIENCE"].data.astype(float)
@@ -1204,7 +1260,13 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
         center = trace_center(unmasked, approximate, band)
 
         profile = spatial_profile(median, center, masked)
-        weights = box_weights(center, box_width, n_columns)
+        if lobe_dt is None:
+            lobe_dt = lobe_reference()[1].to_value(u.K)
+        if aperture == "lobes":
+            widths = lobe_widths(wavelength, lobe_dt, lobe_margin, box_width)
+        else:
+            widths = np.full(n_rows, float(box_width))
+        weights = box_weights(center, widths, n_columns)
         filled = fill_masked(image, masked & (profile > 0), profile)
         in_box = (weights * profile).sum(axis=1)
         with np.errstate(invalid="ignore", divide="ignore"):
@@ -1234,9 +1296,13 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
             row=hdr["ROISTRTY"] + np.arange(n_rows),
             wavelength=np.asarray(wavelength, float),
             column=hdr["ROISTRTX"] + center,
+            aperture_width=widths,
             filled=fraction,
             centroid_column=hdr["ROISTRTX"]
             + (trace * columns).sum(axis=(1, 2)) / total,
             row_shift=dispersion_shift(flux[:, in_band]),
             width=np.sqrt(variance),
+            aperture=aperture,
+            lobe_dt=float(lobe_dt),
+            lobe_margin=float(lobe_margin),
         )

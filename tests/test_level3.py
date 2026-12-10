@@ -20,13 +20,16 @@ from pandorafits.level3 import (
     ROI_EDGE,
     SETTLING,
     Level3HDUList,
+    nirda_spectra_hdus,
     visda_quality,
 )
 from pandorafits.nirda import (
     BOX_WIDTH,
+    LOBE_MARGIN,
     NIRDALevel1HDUList,
     NIRDALevel2HDUList,
     dispersion_shift,
+    lobe_widths,
 )
 from pandorafits.utils import grow_mask
 from pandorafits.visda import VISDALevel2HDUList
@@ -302,7 +305,17 @@ def test_nirda_spectra(tmp_path):
     flux = level3["NIRDA_FLUX"].data
     trace = level3["NIRDA_TRACE"].data
     assert flux.shape == (30, NIRDA_ROWS)
-    assert level3["NIRDA_FLUX"].header["BOXWIDTH"] == BOX_WIDTH
+    header = level3["NIRDA_FLUX"].header
+    assert header["APERTURE"] == "LOBES"
+    assert header["LOBEDT"] == 2.7
+    assert header["LOBEMARG"] == LOBE_MARGIN
+    # The lobe aperture narrows from 12.2 columns at 0.95 um to 8.4 at
+    # 1.55 um, held at the band edges beyond.
+    widths = trace["APWIDTH"]
+    assert np.allclose(widths, lobe_widths(trace["WAVELENGTH"]))
+    assert np.all(np.diff(widths) >= 0)
+    assert np.isclose(widths.min(), 8.38, atol=0.01)
+    assert np.isclose(widths.max(), 12.16, atol=0.01)
     assert np.array_equal(trace["ROW"], ROW0 + np.arange(NIRDA_ROWS))
     assert np.allclose(trace["WAVELENGTH"], np.linspace(1.8, 0.8, NIRDA_ROWS))
     # The trace is fitted on the rows between 0.9 and 1.6 um (8 to 35)
@@ -331,6 +344,27 @@ def test_nirda_spectra(tmp_path):
     assert trace["FILLED"][PEAK_ROW] > 0.6
     assert np.isnan(flux[:, PEAK_ROW]).all()
     assert trace["FILLED"][0] == 0
+
+
+def test_nirda_box_aperture():
+    nirda = level2("NIRDA", 0, 10, 6.3)
+    lobes = nirda.extract_spectra()
+    box = nirda.extract_spectra("box", BOX_WIDTH)
+    assert np.all(box["aperture_width"] == BOX_WIDTH)
+    # Both hold the whole sigma 1.2 trace; they differ by the noise of
+    # the pixels between them.
+    clean = (np.arange(NIRDA_ROWS) != PEAK_ROW) & (box["filled"] == 0)
+    assert np.allclose(
+        lobes["flux"][:, clean].mean(axis=0),
+        box["flux"][:, clean].mean(axis=0),
+        rtol=1e-3,
+    )
+    with pytest.raises(ValueError, match="lobe aperture"):
+        nirda_spectra_hdus(box)
+    with pytest.raises(ValueError, match="Unknown aperture"):
+        nirda.extract_spectra("circle")
+    # Without wavelengths every row gets the box width.
+    assert np.all(lobe_widths(np.full(5, np.nan)) == BOX_WIDTH)
 
 
 def test_visda_flux(tmp_path):
