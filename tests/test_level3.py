@@ -13,11 +13,20 @@ from pandorafits import __version__
 from pandorafits.database import DPC_KEYS
 from pandorafits.database import level3 as level3_module
 from pandorafits.database.level3 import Level3DataBase
-from pandorafits.level3 import Level3HDUList
+from pandorafits.level3 import (
+    HIGH_BACKGROUND,
+    MIN_CAPTURED,
+    POINTING,
+    ROI_EDGE,
+    SETTLING,
+    Level3HDUList,
+    visda_quality,
+)
 from pandorafits.nirda import (
     BOX_WIDTH,
     NIRDALevel1HDUList,
     NIRDALevel2HDUList,
+    dispersion_shift,
 )
 from pandorafits.utils import grow_mask
 from pandorafits.visda import VISDALevel2HDUList
@@ -29,7 +38,8 @@ VERSION = __version__.replace(".", "-")
 LEVEL2_CLASSES = {"NIRDA": NIRDALevel2HDUList, "VISDA": VISDALevel2HDUList}
 
 # Synthetic NIRDA subarray: a curved Gaussian trace with a known flux per
-# row and a row background that changes from frame to frame. A bad pixel
+# row, with features that fix the spectrum's position along the rows, and
+# a row background that changes from frame to frame. A bad pixel
 # on the trace wing is filled; one on the trace peak leaves too little of
 # its row unfilled, so that row is NaN.
 NIRDA_ROWS, NIRDA_COLUMNS = 40, 20
@@ -45,7 +55,8 @@ def trace_center_truth():
 
 
 def row_flux_truth():
-    return 1000.0 * (1 + np.arange(NIRDA_ROWS) / NIRDA_ROWS)
+    rows = np.arange(NIRDA_ROWS)
+    return 1000.0 * (1 + rows / NIRDA_ROWS) * (1 + 0.2 * np.sin(rows / 2.5))
 
 
 def nirda_hdus(nframes, seed=0):
@@ -303,15 +314,18 @@ def test_nirda_spectra(tmp_path):
         atol=0.005,
     )
     # The box holds all of a trace with sigma 1.2. Bad pixels and their
-    # four neighbors are filled from the rows around them.
+    # four neighbors are filled from the rows around them, which misses up
+    # to 1.3% of the flux across the spectrum's features.
     extracted = np.arange(NIRDA_ROWS) != PEAK_ROW
+    clean = extracted & (trace["FILLED"] == 0)
+    assert np.allclose(
+        flux[:, clean].mean(axis=0), row_flux_truth()[clean], rtol=3e-3
+    )
+    assert np.allclose(flux[:, clean], row_flux_truth()[clean], rtol=1e-2)
     assert np.allclose(
         flux[:, extracted].mean(axis=0),
         row_flux_truth()[extracted],
-        rtol=3e-3,
-    )
-    assert np.allclose(
-        flux[:, extracted], row_flux_truth()[extracted], rtol=1e-2
+        rtol=2e-2,
     )
     assert 0.1 < trace["FILLED"][20] < 0.6
     assert trace["FILLED"][PEAK_ROW] > 0.6
@@ -397,7 +411,9 @@ def test_frame_columns():
     level3 = Level3HDUList.from_level2(nirda, visda)
     frames = level3["NIRDA_FRAMES"].data
     assert frames.columns.names[3:] == [
+        "QUALITY",
         "COLUMN",
+        "ROWSHIFT",
         "WIDTH",
         "BACKGROUND",
         "POSX",
@@ -411,6 +427,7 @@ def test_frame_columns():
     centroid = COLUMN0 + np.average(trace_center_truth(), weights=weights)
     assert np.allclose(frames["COLUMN"], centroid, atol=0.005)
     assert np.allclose(frames["WIDTH"], TRACE_SIGMA, atol=0.01)
+    assert np.allclose(frames["ROWSHIFT"], 0, atol=0.01)
     assert np.allclose(
         frames["BACKGROUND"], np.median(nirda["BACKGROUND"].data, axis=1)
     )
@@ -419,6 +436,7 @@ def test_frame_columns():
 
     frames = level3["VISDA_FRAMES"].data
     assert frames.columns.names[3:] == [
+        "QUALITY",
         "ROW",
         "COLUMN",
         "WIDTH",
@@ -427,6 +445,8 @@ def test_frame_columns():
         "CORE3",
         "CORE5",
         "CORE8",
+        "CAPTURED",
+        "EDGE",
         "BACKGROUND",
         "POSX",
         "POSY",
@@ -446,6 +466,9 @@ def test_frame_columns():
     for radius in (3, 5, 8):
         core = 1 - np.exp(-0.5 * radius**2 / STAR_SIGMA**2)
         assert np.allclose(frames[f"CORE{radius}"], core, atol=0.03)
+    # The 12 pixel circle holds all of the star; the ROI edge none of it.
+    assert np.allclose(frames["CAPTURED"], 1, atol=0.01)
+    assert np.allclose(frames["EDGE"], 0, atol=1e-3)
     assert np.allclose(frames["BACKGROUND"], visda["BACKGROUND"].data)
     assert np.isnan(frames["POSX"]).all()
 
@@ -458,6 +481,88 @@ def test_frame_columns():
     assert np.allclose(flux["COLUMN"], (corners + stars)[:, 1], atol=0.02)
     assert np.allclose(flux["WIDTH"], 2.60, atol=0.03)
     assert np.allclose(flux["CORE5"], 0.956, atol=0.01)
+    assert np.allclose(flux["CAPTURED"], 1, atol=0.01)
+
+
+def test_frame_quality():
+    # NIRDA: 6.3 s frames, so the first 20 are within 2 minutes of the
+    # first. Frame 25 has a high background and frame 28 is one column
+    # off.
+    nirda = level2("NIRDA", 0, 30, 6.3)
+    for name in ("SCIENCE", "BACKGROUND"):
+        nirda[name].data[25] += 200.0
+    nirda["SCIENCE"].data[28] = np.roll(nirda["SCIENCE"].data[28], 1, axis=1)
+    # VISDA: frame 3 has a high background.
+    visda = level2("VISDA", 0, 20, 10.0)
+    for name in ("SCIENCE", "BACKGROUND"):
+        visda[name].data[3] += 15.0
+    level3 = Level3HDUList.from_level2(nirda, visda)
+
+    frames = level3["NIRDA_FRAMES"]
+    expected = np.where(np.arange(30) < 20, SETTLING, 0)
+    expected[25] |= HIGH_BACKGROUND
+    expected[28] |= POINTING
+    assert list(frames.data["QUALITY"]) == list(expected)
+    assert frames.header["QBIT4"] == "POINTING"
+    assert frames.header["MAXBKG"] == 180.0
+    assert abs(frames.data["COLUMN"][28] - frames.data["COLUMN"][27] - 1) < 0.1
+
+    frames = level3["VISDA_FRAMES"]
+    expected = np.zeros(20, int)
+    expected[3] = HIGH_BACKGROUND
+    assert list(frames.data["QUALITY"]) == list(expected)
+    assert frames.header["QBIT8"] == "ROI_EDGE"
+    assert "QBIT1" not in frames.header
+
+
+def test_visda_quality():
+    n_frames = 6
+    photometry = dict(
+        row=10.0,
+        column=20.0,
+        centroid_row=np.full(n_frames, 10.0),
+        centroid_column=np.full(n_frames, 20.0),
+        captured=np.full(n_frames, 0.99),
+        edge=np.zeros(n_frames),
+    )
+    # Frame 1 is 1.5 pixels off; frame 2 loses 5% of its flux; frame 3 has
+    # 2% of its flux on the ROI edge; frame 4 has a NaN background.
+    photometry["centroid_row"][1] += 1.5
+    photometry["captured"][2] = 0.94
+    photometry["edge"][3] = 0.02
+    background = np.array([20.0, 20.0, 20.0, 20.0, np.nan, 20.0])
+    quality, cards = visda_quality(photometry, background)
+    assert list(quality) == [
+        0,
+        POINTING,
+        POINTING,
+        ROI_EDGE,
+        HIGH_BACKGROUND,
+        0,
+    ]
+    assert ("MINCAPT", MIN_CAPTURED) in [card[:2] for card in cards]
+
+
+def test_dispersion_shift():
+    rows = np.arange(60, dtype=float)
+
+    def spectrum(shift, tilt=0.0):
+        x = np.linspace(-1, 1, len(rows))
+        shape = 1 + 0.3 * np.sin((rows - shift) / 3) + 0.01 * (rows - shift)
+        return 1000 * shape * (1 + tilt * x)
+
+    shifts = np.array([0.0, 0.2, -0.3, 0.1])
+    spectra = np.array([spectrum(shift) for shift in shifts])
+    measured = dispersion_shift(spectra)
+    assert np.allclose(
+        measured - measured.mean(), shifts - shifts.mean(), atol=0.01
+    )
+    # A change of slope (a chromatic transit) is not a shift; NaN rows are
+    # left out.
+    tilted = np.array([spectrum(0.0, tilt) for tilt in (0, 0.01, -0.01, 0)])
+    tilted[:, 30] = np.nan
+    assert np.allclose(dispersion_shift(tilted), 0, atol=1e-3)
+    assert np.isnan(dispersion_shift(np.full((3, 2), 1.0))).all()
 
 
 def test_visda_flux_without_scene_aperture():

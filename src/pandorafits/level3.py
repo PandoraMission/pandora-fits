@@ -56,25 +56,53 @@ SHAPE_COLUMNS = [
     ("elongation", "ELONG", None),
     ("skew", "SKEW", None),
     *[(f"core{radius}", f"CORE{radius}", None) for radius in CORE_RADII],
+    ("captured", "CAPTURED", None),
+    ("edge", "EDGE", None),
 ]
 
+# Frame QUALITY bits: the pipeline's frame cuts that need no knowledge of
+# the transit. NIRDA uses SETTLING, BACKGROUND and POINTING; VISDA uses
+# BACKGROUND, POINTING and ROI_EDGE.
+SETTLING = 1
+HIGH_BACKGROUND = 2
+POINTING = 4
+ROI_EDGE = 8
+# SETTLING: frames within this time [min] of the file's first frame.
+SETTLING_MINUTES = 2.0
+# BACKGROUND above these [ct/s/pixel].
+MAX_BACKGROUND = {"NIRDA": 180.0, "VISDA": 30.0}
+# POINTING: NIRDA trace column more than this [pix] from its median, or
+# spectrum shifted more than this along the rows; VISDA centroid more than
+# this from its median.
+MAX_OFFSET = {"NIRDA": 0.5, "VISDA": 1.0}
+# POINTING (VISDA): CAPTURED below this fraction of its median over the
+# frames within MAX_OFFSET.
+MIN_CAPTURED = 0.97
+# ROI_EDGE (VISDA): EDGE above this.
+MAX_EDGE = 0.01
 
-def frames_hdu(hdulist, columns=()):
-    """Per-frame table of a Level 2 file: mid-exposure time, exposure time,
-    the frame's index in the file, and ``columns``."""
-    instrument = hdulist[0].header["INSTRMNT"]
+
+def mid_times(hdulist):
+    """Mid-exposure times of a Level 2 file's frames, and its first exposure
+    start and last exposure end."""
     start, end = hdulist.exposure_windows
+    return start + (end - start) / 2, start.min(), end.max()
+
+
+def frames_hdu(hdulist, columns=(), cards=()):
+    """Per-frame table of a Level 2 file: mid-exposure time, exposure time,
+    the frame's index in the file, and ``columns``; ``cards`` go in its
+    header."""
+    instrument = hdulist[0].header["INSTRMNT"]
+    middle, begin, end = mid_times(hdulist)
     exptime = u.Quantity(hdulist.exptime).to(u.s).value
     hdu = fits.BinTableHDU.from_columns(
         [
-            fits.Column(
-                name="TIME",
-                format="D",
-                unit="d",
-                array=(start + (end - start) / 2).jd,
-            ),
+            fits.Column(name="TIME", format="D", unit="d", array=middle.jd),
             fits.Column(name="EXPTIME", format="D", unit="s", array=exptime),
-            fits.Column(name="FRAME", format="K", array=np.arange(len(start))),
+            fits.Column(
+                name="FRAME", format="K", array=np.arange(len(middle))
+            ),
             *columns,
         ],
         name=f"{instrument}_FRAMES",
@@ -86,7 +114,64 @@ def frames_hdu(hdulist, columns=()):
     hdu.header["L2FILE"] = os.path.basename(path) if path else ""
     hdu.header["TIMESYS"] = "UTC"
     hdu.header["TIMEPIXR"] = 0.5
-    return hdu, start.min(), end.max()
+    for key, value, comment in cards:
+        hdu.header[key] = (value, comment)
+    return hdu, begin, end
+
+
+def quality_column(quality):
+    return fits.Column(name="QUALITY", format="J", array=quality)
+
+
+def nirda_quality(hdulist, spectra, background):
+    """Frame QUALITY of a NIRDA file (SETTLING, HIGH_BACKGROUND, POINTING)
+    and the header cards that define it."""
+    middle = mid_times(hdulist)[0]
+    quality = np.zeros(len(background), np.int32)
+    minutes = (middle - middle.min()).to(u.min).value
+    quality[minutes < SETTLING_MINUTES] |= SETTLING
+    quality[~(background < MAX_BACKGROUND["NIRDA"])] |= HIGH_BACKGROUND
+    column = spectra["centroid_column"]
+    steady = (np.abs(column - np.nanmedian(column)) < MAX_OFFSET["NIRDA"]) & (
+        np.abs(spectra["row_shift"]) < MAX_OFFSET["NIRDA"]
+    )
+    quality[~steady] |= POINTING
+    cards = [
+        ("QBIT1", "SETTLING", "within SETTLMIN of the first frame"),
+        ("QBIT2", "BACKGROUND", "BACKGROUND above MAXBKG"),
+        ("QBIT4", "POINTING", "COLUMN off its median or ROWSHIFT > MAXOFF"),
+        ("SETTLMIN", SETTLING_MINUTES, "[min] settling time"),
+        ("MAXBKG", MAX_BACKGROUND["NIRDA"], "[ct/s/pix] largest background"),
+        ("MAXOFF", MAX_OFFSET["NIRDA"], "[pix] largest trace offset"),
+    ]
+    return quality, cards
+
+
+def visda_quality(photometry, background):
+    """Frame QUALITY of a VISDA file (HIGH_BACKGROUND, POINTING, ROI_EDGE)
+    and the header cards that define it."""
+    quality = np.zeros(len(background), np.int32)
+    quality[~(background < MAX_BACKGROUND["VISDA"])] |= HIGH_BACKGROUND
+    offset = np.hypot(
+        photometry["centroid_row"] - photometry["row"],
+        photometry["centroid_column"] - photometry["column"],
+    )
+    settled = offset < MAX_OFFSET["VISDA"]
+    captured = photometry["captured"]
+    reference = np.median(captured[settled]) if settled.any() else np.nan
+    steady = settled & (captured > MIN_CAPTURED * reference)
+    quality[~steady] |= POINTING
+    quality[~(photometry["edge"] < MAX_EDGE)] |= ROI_EDGE
+    cards = [
+        ("QBIT2", "BACKGROUND", "BACKGROUND above MAXBKG"),
+        ("QBIT4", "POINTING", "offset > MAXOFF or CAPTURED low"),
+        ("QBIT8", "ROI_EDGE", "EDGE above MAXEDGE"),
+        ("MAXBKG", MAX_BACKGROUND["VISDA"], "[ct/s/pix] largest background"),
+        ("MAXOFF", MAX_OFFSET["VISDA"], "[pix] largest centroid offset"),
+        ("MINCAPT", MIN_CAPTURED, "smallest CAPTURED / settled median"),
+        ("MAXEDGE", MAX_EDGE, "largest EDGE"),
+    ]
+    return quality, cards
 
 
 def pointing_columns(hdulist):
@@ -105,10 +190,14 @@ def pointing_columns(hdulist):
 
 
 def nirda_frame_columns(hdulist, spectra):
-    """Per-frame NIRDA columns: trace centroid and width
-    (`NIRDALevel2HDUList.extract_spectra`), median row background, and the
-    predicted target position."""
-    return [
+    """Per-frame NIRDA columns: QUALITY (`nirda_quality`), trace centroid,
+    shift along the rows and width (`NIRDALevel2HDUList.extract_spectra`),
+    median row background, and the predicted target position; and the
+    QUALITY header cards."""
+    background = np.median(hdulist["BACKGROUND"].data, axis=1)
+    quality, cards = nirda_quality(hdulist, spectra, background)
+    columns = [
+        quality_column(quality),
         fits.Column(
             name="COLUMN",
             format="D",
@@ -116,23 +205,28 @@ def nirda_frame_columns(hdulist, spectra):
             array=spectra["centroid_column"],
         ),
         fits.Column(
+            name="ROWSHIFT", format="D", unit="pix", array=spectra["row_shift"]
+        ),
+        fits.Column(
             name="WIDTH", format="D", unit="pix", array=spectra["width"]
         ),
         fits.Column(
-            name="BACKGROUND",
-            format="D",
-            unit="ct / s",
-            array=np.median(hdulist["BACKGROUND"].data, axis=1),
+            name="BACKGROUND", format="D", unit="ct / s", array=background
         ),
         *pointing_columns(hdulist),
     ]
+    return columns, cards
 
 
 def visda_frame_columns(hdulist, photometry):
-    """Per-frame VISDA columns: the target's centroid and shape
-    (`VISDALevel2HDUList.aperture_photometry`), background, and the
-    predicted target position."""
-    return [
+    """Per-frame VISDA columns: QUALITY (`visda_quality`), the target's
+    centroid and shape (`VISDALevel2HDUList.aperture_photometry`),
+    background, and the predicted target position; and the QUALITY header
+    cards."""
+    background = hdulist["BACKGROUND"].data
+    quality, cards = visda_quality(photometry, background)
+    columns = [
+        quality_column(quality),
         *[
             fits.Column(
                 name=name, format="D", unit=unit, array=photometry[key]
@@ -140,13 +234,11 @@ def visda_frame_columns(hdulist, photometry):
             for key, name, unit in SHAPE_COLUMNS
         ],
         fits.Column(
-            name="BACKGROUND",
-            format="D",
-            unit="ct / s",
-            array=hdulist["BACKGROUND"].data,
+            name="BACKGROUND", format="D", unit="ct / s", array=background
         ),
         *pointing_columns(hdulist),
     ]
+    return columns, cards
 
 
 def nirda_spectra_hdus(spectra, box_width=BOX_WIDTH):
@@ -289,9 +381,12 @@ def visda_field_hdus(hdulist):
 class Level3HDUList(PandoraHDUList):
     """One observation: the NIRDA and VISDA files that were taken together.
 
-    Each detector has a FRAMES table: time, exposure time, and the
-    per-frame centroid, width, background and predicted target position
-    (VISDA also the PSF elongation, skew and core fractions). NIRDA also
+    Each detector has a FRAMES table: time, exposure time, frame QUALITY
+    bits (cuts that need no knowledge of the transit, defined by QBIT<n>
+    header cards), and the per-frame centroid, width, background and
+    predicted target position (NIRDA also the spectrum's shift along the
+    rows; VISDA also the PSF elongation, skew, core and captured fractions
+    and the flux on the ROI edge). NIRDA also
     has its box spectra (NIRDA_FLUX, frames by rows) and their wavelengths
     and trace (NIRDA_TRACE); VISDA has the target's aperture fluxes
     (VISDA_FLUX) and, with field ROIs, the field stars (VISDA_FIELDS) and
@@ -362,16 +457,16 @@ class Level3HDUList(PandoraHDUList):
                 hdulist = by_instrument[instrument]
                 if instrument == "NIRDA":
                     spectra = hdulist.extract_spectra(BOX_WIDTH)
-                    columns = nirda_frame_columns(hdulist, spectra)
+                    columns, cards = nirda_frame_columns(hdulist, spectra)
                     extensions = nirda_spectra_hdus(spectra, BOX_WIDTH)
                 else:
                     photometry = hdulist.aperture_photometry()
-                    columns = visda_frame_columns(hdulist, photometry)
+                    columns, cards = visda_frame_columns(hdulist, photometry)
                     extensions = [
                         visda_flux_hdu(photometry),
                         *visda_field_hdus(hdulist),
                     ]
-                hdu, begin, end = frames_hdu(hdulist, columns)
+                hdu, begin, end = frames_hdu(hdulist, columns, cards)
                 hdus.extend([hdu, *extensions])
                 begins.append(begin)
                 ends.append(end)

@@ -45,6 +45,9 @@ CENTROID_RADIUS = 12.0
 # CORE_OUTER [pix] of each frame's centroid.
 CORE_RADII = (3, 5, 8)
 CORE_OUTER = 15
+# Captured fraction: flux in the circle of this radius [pix] at the
+# median position over the flux within CORE_OUTER of each frame's centroid.
+CAPTURE_RADIUS = 12
 # Distance [pix] from the predicted position searched for the star.
 SEARCH_RADIUS = 15.0
 # Pixels added around the APERTURE target pixels for FLUX_A.
@@ -168,8 +171,11 @@ def circle_photometry(cube, bad, star, radii=APERTURE_RADII):
     dict
         Per frame: ``flux_r<radius>`` and ``flux_u<radius>``;
         ``centroid_row`` and ``centroid_column``; ``width``, ``elongation``
-        and ``skew``; ``core<radius>``. ``row`` and ``column``: the center
-        of the circles. Positions are in ``cube``.
+        and ``skew``; ``core<radius>``; ``captured`` (flux in the
+        ``CAPTURE_RADIUS`` circle) and ``edge`` (flux on the outer ring of
+        pixels), both over the flux within ``CORE_OUTER`` of the centroid.
+        ``row`` and ``column``: the center of the circles. Positions are in
+        ``cube``.
     """
     shape = cube.shape[1:]
     grid_rows, grid_columns = np.mgrid[: shape[0], : shape[1]]
@@ -193,6 +199,15 @@ def circle_photometry(cube, bad, star, radii=APERTURE_RADII):
     photometry["centroid_column"] = columns
     photometry.update(psf_moments(clean, rows, columns))
     photometry.update(core_fractions(clean, rows, columns))
+    # Pointing and ROI-edge losses, relative to the flux within CORE_OUTER
+    # of each frame's centroid.
+    near = frame_distances(shape, rows, columns) < CORE_OUTER
+    within = (clean * near).sum(axis=(1, 2))
+    captured = circle_weights(shape, row, column, CAPTURE_RADIUS)
+    ring = np.ones(shape, bool)
+    ring[1:-1, 1:-1] = False
+    photometry["captured"] = (clean * captured).sum(axis=(1, 2)) / within
+    photometry["edge"] = (clean * (near & ring)).sum(axis=(1, 2)) / within
     photometry["row"] = row
     photometry["column"] = column
     return photometry

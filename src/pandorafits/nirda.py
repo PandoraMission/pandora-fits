@@ -471,6 +471,46 @@ def fill_masked(image, masked, profile, max_gap=3):
     return filled
 
 
+def dispersion_shift(spectra):
+    """Shift of each spectrum along the rows relative to the median
+    spectrum, to first order (as the pipeline's ``dy``).
+
+    Each spectrum, scaled to the median spectrum's total, is fitted as
+    median + a median + b x median - shift d(median)/d(row), where x runs
+    linearly across the rows. The tilt terms absorb smooth changes of the
+    spectral slope, so a chromatic transit does not leak into the shift.
+    Rows that are NaN in any frame, or next to one, are left out.
+
+    Parameters
+    ----------
+    spectra : np.ndarray
+        (frames, rows).
+
+    Returns
+    -------
+    np.ndarray
+        Shift per frame [rows], positive toward higher rows; NaN with fewer
+        than 3 usable rows.
+    """
+    spectra = np.asarray(spectra, float)
+    finite = np.isfinite(spectra).all(axis=0)
+    template = np.where(finite, np.median(spectra, axis=0), np.nan)
+    gradient = np.gradient(template)
+    use = finite & np.isfinite(gradient)
+    if use.sum() < 3:
+        return np.full(len(spectra), np.nan)
+    template, gradient = template[use], gradient[use]
+    block = spectra[:, use]
+    scaled = block * template.sum() / block.sum(axis=1, keepdims=True)
+    rows = np.flatnonzero(use)
+    x = np.interp(rows, [rows[0], rows[-1]], [-1, 1])
+    design = np.column_stack([gradient, template, x * template])
+    coefficients, *_ = np.linalg.lstsq(
+        design, (scaled - template).T, rcond=None
+    )
+    return -coefficients[0]
+
+
 def get_nirda_ramp_times(hdr):
     times = []
     for e in range(hdr["EXPOSRES"]):
@@ -1112,7 +1152,8 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
         filled image, from the positive pixels of the box in the extracted
         rows: the flux-weighted column (as the pipeline's ``dx``) and the
         rms of the columns about the fitted trace, after removing the
-        frame's mean offset from it.
+        frame's mean offset from it. The shift along the rows is that of
+        the spectrum between 0.9 and 1.6 um (`dispersion_shift`).
 
         Parameters
         ----------
@@ -1126,7 +1167,8 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
             row), ``wavelength`` [um] (WAVELENGTH_SOLUTION), ``column``
             (trace center, detector column) and ``filled`` (fraction of the
             box flux in filled pixels); per frame, ``centroid_column``
-            (detector column) and ``width`` [columns].
+            (detector column), ``row_shift`` [rows] and ``width``
+            [columns].
         """
         hdr = self[0].header
         image = (
@@ -1144,6 +1186,7 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
 
         wavelength = self["WAVELENGTH_SOLUTION"].data["wavelength"]
         band = (wavelength > TRACE_BAND[0]) & (wavelength < TRACE_BAND[1])
+        in_band = band.copy()
         approximate = self._trace_prior()
         if band.any():
             column = trace_column(unmasked, approximate, band)
@@ -1194,5 +1237,6 @@ class NIRDALevel2HDUList(NIRDALevel1HDUList):
             filled=fraction,
             centroid_column=hdr["ROISTRTX"]
             + (trace * columns).sum(axis=(1, 2)) / total,
+            row_shift=dispersion_shift(flux[:, in_band]),
             width=np.sqrt(variance),
         )
