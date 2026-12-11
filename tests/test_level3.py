@@ -28,9 +28,11 @@ from pandorafits.level3 import (
     Level3HDUList,
     coldtip_cards,
     filled_fraction,
+    group_differences,
     high_background,
     nirda_quality,
     nirda_spectra_hdus,
+    readout_cards,
     visda_quality,
 )
 from pandorafits.nirda import (
@@ -685,6 +687,7 @@ def test_frame_columns():
     level3 = Level3HDUList.from_level2(nirda, visda)
     frames = level3["NIRDA_FRAMES"].data
     assert frames.columns.names[3:] == [
+        "GROUPDIFF",
         "QUALITY",
         "COLUMN",
         "ROWSHIFT",
@@ -1064,6 +1067,44 @@ def test_nirda_coldtip_cards(tmp_path):
     header = Level3HDUList.from_level2(nirda)["NIRDA_FRAMES"].header
     assert header["TCLDTIP1"] == ""
     assert header["TCLDTIP2"] == ""
+
+
+def test_nirda_group_differences(tmp_path):
+    # Six groups per integration give five frames per integration,
+    # numbered 0 to 4; the read pattern cards reach NIRDA_FRAMES.
+    nirda = level2("NIRDA", 0, 15, 6.3)
+    nirda.append(fits.ImageHDU(np.repeat([4, 5, 6], 5), name="INTEGRATION"))
+    for key, value in [
+        ("GRPS", 6),
+        ("READS", 2),
+        ("GRPSAVGD", 1),
+        ("RESETS1", 1),
+        ("RESETS2", 1),
+        ("DROPS1", 0),
+        ("DROPS2", 4),
+        ("DROPS3", 0),
+    ]:
+        nirda[0].header[key] = value
+    path = tmp_path / "level3.fits"
+    nirda.to_level3(level2("VISDA", 0, 10, 10.0)).writeto(path)
+    level3 = Level3HDUList(pf.open(path), warn=False)
+    frames = level3["NIRDA_FRAMES"]
+    assert np.array_equal(frames.data["GROUPDIFF"], np.tile(np.arange(5), 3))
+    assert frames.header["GRPS"] == 6
+    assert frames.header["DROPS2"] == 4
+    assert "GRPS" not in level3["VISDA_FRAMES"].header
+    # A truncated first integration starts the count at its first frame.
+    nirda["INTEGRATION"].data = np.r_[[3, 3], np.repeat([4, 5], 5), [6, 6, 6]]
+    assert np.array_equal(
+        group_differences(nirda), [0, 1, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2]
+    )
+    # Without INTEGRATION, or with one of another length, -1.
+    nirda["INTEGRATION"].data = np.arange(3)
+    assert (group_differences(nirda) == -1).all()
+    del nirda["INTEGRATION"]
+    assert (group_differences(nirda) == -1).all()
+    nirda[0].header["GRPS"] = "N/A"
+    assert "GRPS" not in [key for key, _, _ in readout_cards(nirda)]
 
 
 def test_level3_times_files_without_timepixr():

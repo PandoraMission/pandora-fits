@@ -109,6 +109,24 @@ COLDTIP_CARDS = {
     "TCLDTIP1": "[K] CCE cold tip 1 at the start of the file",
     "TCLDTIP2": "[K] CCE cold tip 2 at the start of the file",
 }
+# NIRDA primary cards copied to NIRDA_FRAMES: the read pattern of the
+# integrations. Level 2 makes one frame per pair of consecutive groups
+# (`NIRDALevel1HDUList.difference_sample`), GRPS - 1 frames per
+# integration, numbered by GROUPDIFF. The first difference of an
+# integration reads higher than the later ones: by 16 to 20% in GJ 367 b
+# (3 groups, 2026-03-07 and 08) and 3 to 5% in HD 260655 (2026-11-24 to
+# 29); WASP-17 b and HD 73583 b (6 groups) decline by 62 and 72% from the
+# first difference to the last.
+READOUT_CARDS = {
+    "GRPS": "groups per integration",
+    "READS": "reads per group",
+    "GRPSAVGD": "1: reads of each group averaged onboard",
+    "RESETS1": "resets before the first integration",
+    "RESETS2": "resets before each later integration",
+    "DROPS1": "frames dropped after the resets",
+    "DROPS2": "frames dropped between groups",
+    "DROPS3": "frames dropped after the last group",
+}
 
 
 def mid_times(hdulist):
@@ -292,33 +310,68 @@ def pointing_columns(hdulist):
     return columns
 
 
-def coldtip_cards(hdulist):
-    """The `COLDTIP_CARDS` of a NIRDA Level 2 primary header that hold a
-    finite number. A Level 3 file has one NIRDA file, so its NIRDA_FRAMES
-    header holds that file's values. Others are left out, and the format
-    check then adds them empty with a warning."""
+def numeric_cards(hdulist, comments, kind=float):
+    """The cards of `comments` (keyword: comment) in a Level 2 primary
+    header that hold a finite number, as `kind`. Others are left out, and
+    the format check then adds them empty with a warning."""
     cards = []
-    for key, comment in COLDTIP_CARDS.items():
+    for key, comment in comments.items():
         value = hdulist[0].header.get(key)
         if (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
+            isinstance(value, (int, float, np.number))
+            and not isinstance(value, (bool, np.bool_))
             and np.isfinite(value)
         ):
-            cards.append((key, float(value), comment))
+            cards.append((key, kind(value), comment))
     return cards
 
 
+def coldtip_cards(hdulist):
+    """The `COLDTIP_CARDS` of a NIRDA Level 2 primary header that hold a
+    finite number. A Level 3 file has one NIRDA file, so its NIRDA_FRAMES
+    header holds that file's values."""
+    return numeric_cards(hdulist, COLDTIP_CARDS)
+
+
+def readout_cards(hdulist):
+    """The `READOUT_CARDS` of a NIRDA Level 2 primary header that hold a
+    finite number, as integers."""
+    return numeric_cards(hdulist, READOUT_CARDS, int)
+
+
+def group_differences(hdulist):
+    """GROUPDIFF: the position of each NIRDA Level 2 frame within its
+    integration, 0 for the first difference (group 1 - group 0), counted
+    from the INTEGRATION number of each frame; -1 in files without
+    INTEGRATION or with one that does not match the frames."""
+    n_frames = len(hdulist["TIME"].data)
+    position = np.full(n_frames, -1, np.int16)
+    if "INTEGRATION" not in hdulist:
+        return position
+    integration = np.asarray(hdulist["INTEGRATION"].data).ravel()
+    if len(integration) != n_frames:
+        return position
+    # Frames are in time order: a new integration starts wherever the
+    # number changes.
+    start = np.r_[True, integration[1:] != integration[:-1]]
+    first = np.maximum.accumulate(np.where(start, np.arange(n_frames), 0))
+    return (np.arange(n_frames) - first).astype(np.int16)
+
+
 def nirda_frame_columns(hdulist, spectra):
-    """Per-frame NIRDA columns: QUALITY (`nirda_quality`), trace centroid,
+    """Per-frame NIRDA columns: position within the integration
+    (`group_differences`), QUALITY (`nirda_quality`), trace centroid,
     shift along the rows and width (`NIRDALevel2HDUList.extract_spectra`),
     median row background, and the predicted target position; and the
-    header cards: QUALITY definitions and the file's cold tip temperatures
-    (`coldtip_cards`)."""
+    header cards: QUALITY definitions, the file's cold tip temperatures
+    (`coldtip_cards`) and read pattern (`readout_cards`)."""
     background = np.median(hdulist["BACKGROUND"].data, axis=1)
     quality, cards = nirda_quality(hdulist, spectra, background)
-    cards = cards + coldtip_cards(hdulist)
+    cards = cards + coldtip_cards(hdulist) + readout_cards(hdulist)
     columns = [
+        fits.Column(
+            name="GROUPDIFF", format="I", array=group_differences(hdulist)
+        ),
         quality_column(quality),
         fits.Column(
             name="COLUMN",
@@ -579,18 +632,20 @@ class Level3HDUList(PandoraHDUList):
     Each detector has a FRAMES table: time, exposure time, frame QUALITY
     bits (cuts that need no knowledge of the transit, defined by QBIT<n>
     header cards; NIRDA also has the cold tip temperatures of its Level 0
-    header, TCLDTIP1 and TCLDTIP2), and the per-frame centroid, width,
+    header, TCLDTIP1 and TCLDTIP2, and its read pattern, GRPS, READS and
+    the RESETS and DROPS cards), and the per-frame centroid, width,
     background and predicted target position (NIRDA also the spectrum's
-    shift along the
-    rows; VISDA also the PSF elongation, skew, core and captured fractions
-    and the flux on the ROI edge). NIRDA also
+    shift along the rows and each frame's position within its integration,
+    GROUPDIFF; VISDA also the PSF elongation, skew, core and captured
+    fractions and the flux on the ROI edge). NIRDA also
     has its optimal spectra (NIRDA_FLUX, frames by rows), its spectra in
     an aperture that keeps both PSF lobes (NIRDA_FLUX_APER), and their
     wavelengths, trace, aperture widths, residual background and
     guard-band flux (NIRDA_TRACE); VISDA has the target's aperture fluxes
     (VISDA_FLUX), its 33 x 33 pixel stamp per frame (VISDA_STAMP, with
-    VISDA_STAMP_QUALITY) and, with field ROIs, the field stars (VISDA_FIELDS) and
-    their fluxes and shapes per frame (VISDA_FIELD_FLUX). An incomplete
+    VISDA_STAMP_QUALITY) and, with field ROIs, the field stars
+    (VISDA_FIELDS) and their fluxes and shapes per frame
+    (VISDA_FIELD_FLUX). An incomplete
     observation has only one of the two detectors, and only that
     detector's extensions.
     """

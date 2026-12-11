@@ -111,6 +111,7 @@ These are the regressors that `pandora-analysis` uses for systematics.
 | `COLUMN` | Flux-weighted trace column | Centroid column |
 | `ROW` | | Centroid row |
 | `ROWSHIFT` | Shift of the spectrum along the rows | |
+| `GROUPDIFF` | Position of the frame within its integration: 0 for group 1 minus group 0, up to `GRPS` - 2; -1 when Level 2 has no `INTEGRATION` | |
 | `WIDTH` | Trace width [columns] | PSF width [pix] |
 | `ELONG`, `SKEW` | | PSF elongation and skew |
 | `CORE3`, `CORE5`, `CORE8` | | Flux within 3, 5 and 8 pixels over the flux within 15 |
@@ -120,6 +121,8 @@ These are the regressors that `pandora-analysis` uses for systematics.
 | `POSX`, `POSY` | Target position predicted from the attitude | Same |
 
 The `NIRDA_FRAMES` header also holds the cold tip temperatures that the NIRDA Level 0 header records at the start of the file, `TCLDTIP1` and `TCLDTIP2` [K]. A Level 3 file has one NIRDA file, so these are that file's values. They come from the science file's header, not from telemetry. pandora-fits sets no QUALITY bit from them; pandora-analysis cuts files whose cold tip 2 is above 128 K (cut `coldtip`).
+
+It also holds the read pattern of the NIRDA file: `GRPS`, `READS`, `GRPSAVGD`, `RESETS1`, `RESETS2`, `DROPS1`, `DROPS2` and `DROPS3`. Level 2 makes `GRPS` - 1 frames per integration, one per pair of consecutive groups, and their level depends on their place in the ramp: the first difference reads 3 to 20% higher than the second in the 3-group files of GJ 367 b and HD 260655, and the 6-group files of WASP-17 b and HD 73583 b decline by 62 and 72% from the first difference to the last. pandora-analysis brings the frames of each `GROUPDIFF` to one level.
 
 **Frame QUALITY bits** (cuts that need no transit; defined by `QBIT<n>` cards)
 
