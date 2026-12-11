@@ -10,8 +10,7 @@ import astropy.units as u
 import numpy as np
 import pandas as pd
 import pandoraaperture as pa
-
-# from astropy.coordinates import SkyCoord
+from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.table import Table
 from astropy.time import Time
@@ -314,6 +313,15 @@ class ProcessingMixins:
             # by astropy.wcs but first-wins on write.
             self[1].header.update(wcs_hdr)
         x, y = wcs.world_to_pixel(self.coord)
+        if not (np.isfinite(x) and np.isfinite(y)):
+            # The target is far from the pointing (another target's
+            # attitude samples), where the projection has no pixel.
+            center = SkyCoord(*wcs.wcs.crval, unit="deg")
+            raise ValueError(
+                "Target not on the detector: the WCS center (RA "
+                f"{wcs.wcs.crval[0]:.3f}, Dec {wcs.wcs.crval[1]:.3f} deg) is "
+                f"{center.separation(self.coord).deg:.1f} deg from it."
+            )
         self[0].header["POSX"], self[0].header["POSY"] = (
             (float(x), "X [column] Pixel position of target"),
             (float(y), "Y [row] Pixel position of target"),

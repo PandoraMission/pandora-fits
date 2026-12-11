@@ -26,6 +26,7 @@ from pandorafits.level3 import (
     SETTLING,
     SETTLING_MINUTES,
     Level3HDUList,
+    coldtip_cards,
     filled_fraction,
     high_background,
     nirda_quality,
@@ -537,6 +538,19 @@ def test_nirda_optimal_bright_star():
     )
 
 
+def test_nirda_spectra_without_valid_rows():
+    # Every row masked: the spectra are NaN and the cards without a value
+    # (CONTAM) are left out instead of stopping the file.
+    hdus = nirda_hdus(10)
+    hdus[1].data[:] = 1
+    nirda = level2("NIRDA", 0, 10, 6.3, images=hdus)
+    spectra = nirda.extract_spectra()
+    assert np.isnan(spectra["contamination"])
+    flux, _, _ = nirda_spectra_hdus(spectra)
+    assert "CONTAM" not in flux.header
+    assert np.isnan(flux.data).all()
+
+
 def test_frame_profiles():
     # A bright star that jitters keeps its frame profiles; a steady star
     # under a bright sky, whose frame profiles hold only noise, takes the
@@ -1027,6 +1041,29 @@ def test_incomplete_observation(tmp_path):
     assert not level3[0].header["HASVISDA"]
     assert "VISDA_FRAMES" not in level3
     assert len(level3["NIRDA_FRAMES"].data) == 10
+
+
+def test_nirda_coldtip_cards(tmp_path):
+    # The cold tip temperatures of the NIRDA Level 0 header reach the
+    # NIRDA_FRAMES header (the 2026-09-17 20:17 TOI-544 b values).
+    nirda = level2("NIRDA", 0, 10, 6.3)
+    nirda[0].header["TCLDTIP1"] = 136.0
+    nirda[0].header["TCLDTIP2"] = 135.6
+    path = tmp_path / "level3.fits"
+    nirda.to_level3(level2("VISDA", 0, 10, 10.0)).writeto(path)
+    level3 = Level3HDUList(pf.open(path), warn=False)
+    header = level3["NIRDA_FRAMES"].header
+    assert header["TCLDTIP1"] == 136.0
+    assert header["TCLDTIP2"] == 135.6
+    assert "TCLDTIP2" not in level3["VISDA_FRAMES"].header
+    # Missing or non-numeric values are not copied; the format check adds
+    # the cards empty.
+    del nirda[0].header["TCLDTIP1"]
+    nirda[0].header["TCLDTIP2"] = "N/A"
+    assert coldtip_cards(nirda) == []
+    header = Level3HDUList.from_level2(nirda)["NIRDA_FRAMES"].header
+    assert header["TCLDTIP1"] == ""
+    assert header["TCLDTIP2"] == ""
 
 
 def test_level3_times_files_without_timepixr():

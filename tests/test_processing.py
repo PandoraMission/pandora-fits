@@ -236,6 +236,15 @@ def test_append_wcs_replaces_earlier_wcs():
     assert np.isclose(hdulist.wcs.wcs.crval[0], header["CRVAL1"])
 
 
+def test_append_wcs_target_far_from_pointing():
+    # Another target's pointing, 140 deg away: no pixel position.
+    hdulist = make_pointed_nirda_hdulist(ra=150.0)
+    hdulist[0].header["DEC"] = -40.0
+    with pytest.raises(ValueError, match="Target not on the detector"):
+        hdulist._append_wcs()
+    assert "POSX" not in hdulist[0].header
+
+
 class FakeAstrometryDataBase:
     def __enter__(self):
         return self

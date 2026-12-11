@@ -101,6 +101,14 @@ MAX_EDGE = 0.01
 # the median is 0.017 and 98.6% are below 0.05; files with a mask spoiled
 # by a pointing excursion reached 0.13 to 0.20.
 MAX_FILL = 0.05
+# NIRDA primary cards copied to NIRDA_FRAMES: the cold tip temperatures
+# [K] that the Level 0 header records at the start of the file. They are
+# header values of the science file, not telemetry; pandora-analysis cuts
+# files with a warm cold tip 2.
+COLDTIP_CARDS = {
+    "TCLDTIP1": "[K] CCE cold tip 1 at the start of the file",
+    "TCLDTIP2": "[K] CCE cold tip 2 at the start of the file",
+}
 
 
 def mid_times(hdulist):
@@ -284,13 +292,32 @@ def pointing_columns(hdulist):
     return columns
 
 
+def coldtip_cards(hdulist):
+    """The `COLDTIP_CARDS` of a NIRDA Level 2 primary header that hold a
+    finite number. A Level 3 file has one NIRDA file, so its NIRDA_FRAMES
+    header holds that file's values. Others are left out, and the format
+    check then adds them empty with a warning."""
+    cards = []
+    for key, comment in COLDTIP_CARDS.items():
+        value = hdulist[0].header.get(key)
+        if (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and np.isfinite(value)
+        ):
+            cards.append((key, float(value), comment))
+    return cards
+
+
 def nirda_frame_columns(hdulist, spectra):
     """Per-frame NIRDA columns: QUALITY (`nirda_quality`), trace centroid,
     shift along the rows and width (`NIRDALevel2HDUList.extract_spectra`),
     median row background, and the predicted target position; and the
-    QUALITY header cards."""
+    header cards: QUALITY definitions and the file's cold tip temperatures
+    (`coldtip_cards`)."""
     background = np.median(hdulist["BACKGROUND"].data, axis=1)
     quality, cards = nirda_quality(hdulist, spectra, background)
+    cards = cards + coldtip_cards(hdulist)
     columns = [
         quality_column(quality),
         fits.Column(
@@ -349,19 +376,28 @@ def nirda_spectra_hdus(spectra):
     flux.header["UNIT"] = ("ct / s", "optimal flux per frame and row")
     flux.header["EXTRACT"] = ("OPTIMAL", "profile-weighted (Horne 1986)")
     flux.header["PROFILE"] = ("SHRUNK", "frame profiles shrunk to the median")
-    flux.header["SHRINKW"] = (
-        spectra["shrink_weight"],
-        "frame profile weight (0 median, 1 frame)",
-    )
-    flux.header["NOISEA"] = (
-        spectra["noise"][0],
-        "[(ct/s)^2] pixel variance a + b level: a",
-    )
-    flux.header["NOISEB"] = (spectra["noise"][1], "[ct/s] b")
-    flux.header["CONTAM"] = (
-        spectra["contamination"],
-        "guard-band flux / aperture flux",
-    )
+    # A file without valid rows has no contamination (NaN); FITS headers
+    # take no NaN, so such cards are left out.
+    for key, value, comment in [
+        (
+            "SHRINKW",
+            spectra["shrink_weight"],
+            "frame profile weight (0 median, 1 frame)",
+        ),
+        (
+            "NOISEA",
+            spectra["noise"][0],
+            "[(ct/s)^2] pixel variance a + b level: a",
+        ),
+        ("NOISEB", spectra["noise"][1], "[ct/s] b"),
+        (
+            "CONTAM",
+            spectra["contamination"],
+            "guard-band flux / aperture flux",
+        ),
+    ]:
+        if np.isfinite(value):
+            flux.header[key] = (value, comment)
     flux.header["GUARDIN"] = (GUARD_BAND[0], "[pix] guard band inner edge")
     flux.header["GUARDOUT"] = (GUARD_BAND[1], "[pix] guard band outer edge")
     aperture = fits.ImageHDU(spectra["aperture_flux"], name="NIRDA_FLUX_APER")
@@ -542,8 +578,10 @@ class Level3HDUList(PandoraHDUList):
 
     Each detector has a FRAMES table: time, exposure time, frame QUALITY
     bits (cuts that need no knowledge of the transit, defined by QBIT<n>
-    header cards), and the per-frame centroid, width, background and
-    predicted target position (NIRDA also the spectrum's shift along the
+    header cards; NIRDA also has the cold tip temperatures of its Level 0
+    header, TCLDTIP1 and TCLDTIP2), and the per-frame centroid, width,
+    background and predicted target position (NIRDA also the spectrum's
+    shift along the
     rows; VISDA also the PSF elongation, skew, core and captured fractions
     and the flux on the ROI edge). NIRDA also
     has its optimal spectra (NIRDA_FLUX, frames by rows), its spectra in
