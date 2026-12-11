@@ -78,3 +78,4 @@ Notable changes to `pandorafits`, newest version first. Every change that affect
 - Allows Python `>=3.9,<3.15`; CI also tests 3.14.
 - New dependency `pandorapsf`, from the `soc-updates` branch of `jrenaud90/pandora-psf` (NIRDA lobe aperture); Level 3 records its version in `PPSOFTV`.
 - `pandoraaperture` comes from the `soc-updates` branch of `jrenaud90/pandora-aperture` (Python 3.13+ and numpy 2.4 support). `pandorasat` is no longer a dev dependency.
+- `lxml` is no longer a dependency (unused; `database.targets` reads XML with the standard library). lxml 5 has no Python 3.14 wheels and does not build there without libxml2.

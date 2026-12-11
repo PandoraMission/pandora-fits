@@ -12,7 +12,6 @@ packages = [
 [tool.poetry.dependencies]
 python = ">=3.9,<3.15"
 pandas = "^2.2.2"
-lxml = "^5.3.0"
 astropy = ">=5"
 openpyxl = "^3.1.5"
 pandoraaperture = {git = "https://github.com/jrenaud90/pandora-aperture.git", branch = "soc-updates"}
