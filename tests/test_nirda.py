@@ -1,17 +1,22 @@
 # Third-party
 import numpy as np
+import pandas as pd
 import pytest
 from astropy.io import fits
 
 # First-party/Local
 import pandorafits as pf
+from pandorafits import nirda as nirda_module
 from pandorafits.nirda import (
     NIRDALevel0HDUList,
     NIRDALevel1HDUList,
     get_nirda_acqd_ints,
     get_nirda_acquired_duration,
+    RECOVERED_CORNER_COMMENT,
     quality_mask,
+    recovered_window_corner,
 )
+from pandorafits.utils import convert_time
 
 
 def test_level1_keeps_raw_counts(tmp_path):
@@ -156,14 +161,80 @@ def test_acquired_duration_counts_complete_integrations():
     assert get_nirda_acquired_duration(header, 1) == 0
 
 
-def test_window_without_corner_is_refused():
-    # Nine all-reads files of March to June 2026 record a (0, 0) corner.
+def neighbor_rows(start, entries, size=(1, 1)):
+    """Level 0 database rows of a window `size`: (days from `start`,
+    targ_id, corner)."""
+    return pd.DataFrame(
+        [
+            dict(
+                jd=start + days,
+                instrmnt="NIRDA",
+                targ_id=target,
+                roisizex=size[0],
+                roisizey=size[1],
+                roistrtx=corner[0],
+                roistrty=corner[1],
+            )
+            for days, target, corner in entries
+        ]
+    )
+
+
+def test_window_without_corner_is_refused(monkeypatch):
+    # All-reads files of March to June 2026 record a (0, 0) corner; with
+    # no neighboring file of the same window size it stays unknown.
+    monkeypatch.setattr(
+        nirda_module, "recovered_window_corner", lambda hdr: None
+    )
     data = ramp_groups(100.0)
     with pytest.raises(ValueError, match="corner missing"):
         flight_level0(data, column=0, row=0).fix()
     # Windows anywhere else are kept, the March and April ones included.
     for column, row in [(1968, 824), (1855, 1107), (1737, 907)]:
         assert flight_level0(data, column=column, row=row).fix().fixed
+
+
+def test_window_corner_from_neighbors(monkeypatch):
+    data = ramp_groups(100.0)
+    header = flight_level0(data, column=0, row=0)[0].header
+    header["TARG_ID"] = "WASP-178b"
+    start = convert_time(header["CORSTIME"], header["FINETIME"]).jd
+    window = (1737, 962)
+    # The same corner before and after (other targets, days apart).
+    rows = neighbor_rows(
+        start, [(-8.0, "TOI-3235b", window), (2.0, "WASP-80b", window)]
+    )
+    assert recovered_window_corner(header, rows) == window
+    # The file after is more than RECOVER_CORNER_DAYS away: one side only,
+    # of another target.
+    rows = neighbor_rows(
+        start, [(-8.0, "TOI-3235b", window), (15.0, "WASP-80b", window)]
+    )
+    assert recovered_window_corner(header, rows) is None
+    # Different corners before and after: unknown.
+    rows = neighbor_rows(start, [(-1.0, "A", (1737, 907)), (1.0, "B", window)])
+    assert recovered_window_corner(header, rows) is None
+    # One side only: the same target within 3 hours.
+    rows = neighbor_rows(start, [(-0.05, "WASP-178b", window)])
+    assert recovered_window_corner(header, rows) == window
+    rows = neighbor_rows(start, [(-0.05, "TOI-3235b", window)])
+    assert recovered_window_corner(header, rows) is None
+    rows = neighbor_rows(start, [(-1.0, "WASP-178b", window)])
+    assert recovered_window_corner(header, rows) is None
+    # Other window sizes and (0, 0) corners do not count.
+    rows = neighbor_rows(
+        start, [(-1.0, "A", (0, 0)), (1.0, "B", window)]
+    ).assign(roisizey=[1, 3])
+    assert recovered_window_corner(header, rows) is None
+    # fix() applies it and marks the header.
+    monkeypatch.setattr(
+        nirda_module, "recovered_window_corner", lambda hdr: window
+    )
+    fixed = flight_level0(data, column=0, row=0).fix()
+    assert (fixed[0].header["ROISTRTX"], fixed[0].header["ROISTRTY"]) == (
+        window
+    )
+    assert RECOVERED_CORNER_COMMENT in fixed[0].header["COMMENT"]
 
 
 @pytest.mark.parametrize(

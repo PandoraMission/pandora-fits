@@ -748,6 +748,20 @@ class ProcessingMixins:
             new._append_wcs()
             new._append_quality()
             new._append_wavelength()
+            # A window corner taken from the files around the file must be
+            # confirmed by the target's red filter edge.
+            from .nirda import RECOVERED_CORNER_COMMENT
+
+            source = new["WAVELENGTH_SOLUTION"].header["WAVSRC"]
+            comments = [str(c) for c in new[0].header.get("COMMENT", [])]
+            recovered = RECOVERED_CORNER_COMMENT in comments
+            if recovered and source != "EDGE":
+                raise ValueError(
+                    "NIRDA window corner taken from the files around it, "
+                    "but the red filter edge does not confirm the target "
+                    "row (WAVSRC = 'WCS'); the file cannot be placed on "
+                    "the detector."
+                )
 
         new._append_aperture_extension()
         new._append_background()

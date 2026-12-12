@@ -120,6 +120,88 @@ def get_nirda_acquired_duration(hdr0, nframes=None):
     return float((last_read + 1) * get_nirda_frame_time(hdr0).to_value(u.s))
 
 
+# Window corner of files that record (0, 0): taken from the NIRDA files of
+# the same window size within this many days before and after.
+RECOVER_CORNER_DAYS = 14.0
+# With a file on one side only, it must be of the same target and within
+# this many hours.
+RECOVER_CORNER_ONE_SIDE_HOURS = 3.0
+# Primary header COMMENT of a file whose corner was recovered (COMMENT
+# cards pass the format templates unchanged).
+RECOVERED_CORNER_COMMENT = "Window corner taken from neighboring files."
+
+
+def recovered_window_corner(hdr0, neighbors=None):
+    """Window corner of a NIRDA file whose header records (0, 0).
+
+    The all-reads files (``GRPSAVGD = 0``) of March to June 2026 record
+    ``ROISTRTX = ROISTRTY = 0``. Their window is the one commanded for the
+    observation: the scene of the WASP-178 b, WASP-69 b and TOI-3235 b
+    files of June 2026 (80 by 250) matches the files of the same window
+    size around them at (1737, 962) to the column and row (WASP-178 b
+    against its own 80 by 400 files at (1737, 907): 0 columns and 55 rows,
+    correlation 0.97 and 0.93). The corner is taken from the nearest file
+    of the same window size with a recorded corner before and after the
+    file, within `RECOVER_CORNER_DAYS`, when both give the same corner, or
+    from a file of the same target within `RECOVER_CORNER_ONE_SIDE_HOURS`
+    when only one side has one. `NIRDALevel0HDUList.fix` adds the primary
+    COMMENT `RECOVERED_CORNER_COMMENT`, and Level 2 then requires the red
+    filter edge of the data to confirm the target row
+    (``WAVSRC = 'EDGE'``).
+
+    Parameters
+    ----------
+    hdr0 : astropy.io.fits.Header
+        Primary header.
+    neighbors : pandas.DataFrame, optional
+        Level 0 database rows (``jd``, ``instrmnt``, ``targ_id``,
+        ``roisizex``, ``roisizey``, ``roistrtx``, ``roistrty``); read from
+        `Level0DataBase` when not given.
+
+    Returns
+    -------
+    tuple of int or None
+        ``(ROISTRTX, ROISTRTY)``, or None when the neighbors do not decide
+        it.
+    """
+    start = convert_time(hdr0["CORSTIME"], hdr0["FINETIME"]).jd
+    if neighbors is None:
+        from .database import Level0DataBase
+
+        with Level0DataBase() as db:
+            neighbors = db.to_pandas(
+                time_range=(
+                    start - RECOVER_CORNER_DAYS,
+                    start + RECOVER_CORNER_DAYS,
+                ),
+                instrmnt="NIRDA",
+            )
+    if neighbors is None or not len(neighbors):
+        return None
+    rows = neighbors[
+        (neighbors.roisizex == hdr0.get("ROISIZEX"))
+        & (neighbors.roisizey == hdr0.get("ROISIZEY"))
+        & ~((neighbors.roistrtx == 0) & (neighbors.roistrty == 0))
+        & (np.abs(neighbors.jd - start) <= RECOVER_CORNER_DAYS)
+    ]
+    before = rows[rows.jd < start].sort_values("jd").tail(1)
+    after = rows[rows.jd > start].sort_values("jd").head(1)
+    corners = [
+        (int(r.roistrtx), int(r.roistrty))
+        for part in (before, after)
+        for r in part.itertuples()
+    ]
+    if len(corners) == 2:
+        return corners[0] if corners[0] == corners[1] else None
+    if len(corners) == 1:
+        side = before if len(before) else after
+        same_target = side.targ_id.iloc[0] == hdr0.get("TARG_ID")
+        hours = abs(side.jd.iloc[0] - start) * 24
+        if same_target and hours <= RECOVER_CORNER_ONE_SIDE_HOURS:
+            return corners[0]
+    return None
+
+
 # Rows used to find the target's red filter edge, relative to the target's
 # expected (WCS) row: the trace rows that set its column, the red plateau,
 # and the first row searched for the edge. The spectrum's red end is at the
@@ -957,16 +1039,27 @@ class NIRDALevel0HDUList(PandoraHDUList):
         if self.fixed:
             return self
         hdr = self[0].header
-        # Nine all-reads files of March to June 2026 record a window corner
-        # of (0, 0), but their right columns are the detector's reference
-        # columns (2044-2047): the corner is missing, and the trace cannot
-        # be placed on the detector. Headers without the cards are kept.
+        # The all-reads files of March to June 2026 record a window corner
+        # of (0, 0). The corner comes from the files around them
+        # (`recovered_window_corner`, marked by RECOVERED_CORNER_COMMENT,
+        # which Level 2 checks against the red filter edge); without one
+        # the trace cannot be placed on the detector. Headers without the
+        # cards are kept.
         corner = (hdr.get("ROISTRTX"), hdr.get("ROISTRTY"))
         if corner == (0, 0) and hdr.get("ROISIZEX", 2048) < 2048:
-            raise ValueError(
-                "NIRDA window corner missing (ROISTRTX = ROISTRTY = 0 for a "
-                f"{hdr.get('ROISIZEX')} x {hdr.get('ROISIZEY')} window); the "
-                "file cannot be placed on the detector."
+            recovered = recovered_window_corner(hdr)
+            if recovered is None:
+                raise ValueError(
+                    "NIRDA window corner missing (ROISTRTX = ROISTRTY = 0 "
+                    f"for a {hdr.get('ROISIZEX')} x {hdr.get('ROISIZEY')} "
+                    "window) and not given by the files around it; the "
+                    "file cannot be placed on the detector."
+                )
+            hdr["ROISTRTX"], hdr["ROISTRTY"] = recovered
+            hdr["COMMENT"] = RECOVERED_CORNER_COMMENT
+            logger.warning(
+                f"NIRDA window corner recorded as (0, 0); using {recovered} "
+                "from the files of the same window size around it."
             )
         acqd_ints = get_nirda_acqd_ints(hdr, self["SCIENCE"].data.shape[0])
         if acqd_ints == 0:
