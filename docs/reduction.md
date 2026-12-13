@@ -119,6 +119,9 @@ These are the regressors that `pandora-analysis` uses for systematics.
 | `EDGE` | | Fraction of the flux on the ROI edge |
 | `BACKGROUND` | Median over rows | Per frame |
 | `POSX`, `POSY` | Target position predicted from the attitude | Same |
+| `JITLO`, `JITHI` | Pointing jitter [arcsec] below and above 1 Hz within the frame, from the 5 Hz attitude samples (`ASTROMETRY`) | Same |
+| `EARTHANG` | Angle from the boresight to the Earth center [deg] | Same |
+| `VITLMISS` | Attitude samples missing in the frame | Same |
 
 The `NIRDA_FRAMES` header also holds the cold tip temperatures that the NIRDA Level 0 header records at the start of the file, `TCLDTIP1` and `TCLDTIP2` [K]. A Level 3 file has one NIRDA file, so these are that file's values. They come from the science file's header, not from telemetry. pandora-fits sets no QUALITY bit from them; pandora-analysis cuts files whose cold tip 2 is above 128 K (cut `coldtip`).
 

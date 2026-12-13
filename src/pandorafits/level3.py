@@ -11,10 +11,11 @@ from astropy.time import Time
 from pandorapsf import __version__ as ppversion
 from pandoraref import __version__ as prversion
 
-from . import FORMATSDIR, __version__
+from . import FORMATSDIR, __version__, logger
 from .fits import PandoraHDUList
 from .io import register_hdulist
 from .nirda import GUARD_BAND, TRACE_BAND
+from .utils import attitude_glitches, circular_mean_deg, wrap_deg
 from .visda import APERTURE_GROW, CORE_RADII, MASK_BAD_BEYOND
 
 __all__ = ["Level3HDUList"]
@@ -46,6 +47,14 @@ TARGET_CARDS = [
 ]
 
 INSTRUMENTS = ["NIRDA", "VISDA"]
+
+# Pointing jitter per frame (`pointing_jitter`): the 5 Hz attitude samples
+# are smoothed with a running mean over 1 / JITTER_SPLIT seconds (first
+# null at JITTER_SPLIT Hz). JITLO is the rms of the smoothed offsets
+# about their frame mean, JITHI the rms of the samples about the smoothed
+# offsets. Frames with fewer than MIN_JITTER_SAMPLES samples get NaN.
+JITTER_SPLIT = 1.0
+MIN_JITTER_SAMPLES = 5
 
 
 # Per-frame star measurements of `visda.circle_photometry`: key, column
@@ -295,19 +304,123 @@ def visda_quality(photometry, background, exptime):
     return quality, cards
 
 
+def pointing_jitter(seconds, ra, dec, roll, starts, ends):
+    """Rms pointing offsets in each exposure window below and above
+    JITTER_SPLIT Hz.
+
+    Samples that are not finite, are exactly 0 or are single-sample
+    glitches (`utils.attitude_glitches`) are left out, as in the pointing
+    averages of VECTORS.
+
+    Parameters
+    ----------
+    seconds : np.ndarray
+        Attitude sample times [s].
+    ra, dec, roll : np.ndarray
+        Attitude samples [deg].
+    starts, ends : np.ndarray
+        Exposure windows [s], on the clock of `seconds`.
+
+    Returns
+    -------
+    low, high : np.ndarray
+        JITLO and JITHI [arcsec] per window: the rms of the running mean
+        over 1 / JITTER_SPLIT s about its window mean, and the rms of the
+        samples about the running mean (RA times cos Dec and Dec offsets
+        added in quadrature). NaN for windows with fewer than
+        MIN_JITTER_SAMPLES samples.
+    """
+    seconds, ra, dec, roll = (
+        np.asarray(a, float) for a in (seconds, ra, dec, roll)
+    )
+    starts, ends = np.asarray(starts, float), np.asarray(ends, float)
+    low, high = np.full(len(starts), np.nan), np.full(len(starts), np.nan)
+    valid = np.isfinite(seconds) & np.isfinite(ra) & np.isfinite(dec)
+    valid &= np.isfinite(roll) & (ra != 0) & (dec != 0) & (roll != 0)
+    if valid.sum() < MIN_JITTER_SAMPLES:
+        return low, high
+    order = np.argsort(seconds[valid])
+    t, ra, dec, roll = (a[valid][order] for a in (seconds, ra, dec, roll))
+    keep = ~attitude_glitches(ra, dec, roll)
+    t, ra, dec = t[keep], ra[keep], dec[keep]
+    dec0 = float(np.mean(dec))
+    x = wrap_deg(ra - circular_mean_deg(ra)) * np.cos(np.radians(dec0))
+    x, y = x * 3600, (dec - dec0) * 3600
+    # Running mean over the samples within half the window of each one.
+    half = 0.5 / JITTER_SPLIT
+    first = np.searchsorted(t, t - half, "left")
+    last = np.searchsorted(t, t + half, "right")
+    count = last - first
+    smooth = []
+    for offsets in (x, y):
+        total = np.concatenate([[0.0], np.cumsum(offsets)])
+        smooth.append((total[last] - total[first]) / count)
+    sx, sy = smooth
+    rx, ry = x - sx, y - sy
+    begin = np.searchsorted(t, starts, "left")
+    end = np.searchsorted(t, ends, "left")
+    for i, (j, k) in enumerate(zip(begin, end)):
+        if k - j < MIN_JITTER_SAMPLES:
+            continue
+        lx, ly = sx[j:k] - sx[j:k].mean(), sy[j:k] - sy[j:k].mean()
+        low[i] = np.sqrt(np.mean(lx**2 + ly**2))
+        high[i] = np.sqrt(np.mean(rx[j:k] ** 2 + ry[j:k] ** 2))
+    return low, high
+
+
 def pointing_columns(hdulist):
-    """POSX and POSY: the target's detector position predicted from the
-    attitude in each frame (VECTORS), NaN without VECTORS."""
+    """Per-frame pointing columns, NaN where their source is missing:
+
+    - POSX and POSY: the target's detector position predicted from the
+      attitude in each frame (VECTORS);
+    - JITLO and JITHI: the pointing jitter below and above JITTER_SPLIT Hz
+      within each frame (`pointing_jitter`), from the attitude samples
+      (ASTROMETRY);
+    - EARTHANG: the angle between the boresight and the center of the
+      Earth, and VITLMISS: the attitude samples missing or invalid in the
+      frame (VECTORS)."""
     n_frames = len(hdulist["TIME"].data)
-    columns = []
-    for name in ("POSX", "POSY"):
-        values = np.full(n_frames, np.nan)
-        if "VECTORS" in hdulist:
-            values = hdulist["VECTORS"].data[name.lower()]
-        columns.append(
-            fits.Column(name=name, format="D", unit="pix", array=values)
-        )
-    return columns
+    values = {
+        name: np.full(n_frames, np.nan)
+        for name in ("POSX", "POSY", "EARTHANG", "VITLMISS")
+    }
+    if "VECTORS" in hdulist:
+        vectors = hdulist["VECTORS"].data
+        for name, key in (
+            ("POSX", "posx"),
+            ("POSY", "posy"),
+            ("EARTHANG", "earth_angle"),
+            ("VITLMISS", "vitl_missing_frames"),
+        ):
+            if key in vectors.columns.names:
+                values[name] = np.asarray(vectors[key], float)
+    low, high = np.full(n_frames, np.nan), np.full(n_frames, np.nan)
+    if "ASTROMETRY" in hdulist:
+        try:
+            times, ra, dec, roll = hdulist.astrometry
+        except (KeyError, ValueError) as error:
+            logger.warning(f"No attitude samples for the jitter: {error}")
+        else:
+            starts, ends = hdulist.exposure_windows
+            zero = starts.min()
+            low, high = pointing_jitter(
+                (times - zero).to_value(u.s),
+                ra,
+                dec,
+                roll,
+                (starts - zero).to_value(u.s),
+                (ends - zero).to_value(u.s),
+            )
+    return [
+        fits.Column(name="POSX", format="D", unit="pix", array=values["POSX"]),
+        fits.Column(name="POSY", format="D", unit="pix", array=values["POSY"]),
+        fits.Column(name="JITLO", format="D", unit="arcsec", array=low),
+        fits.Column(name="JITHI", format="D", unit="arcsec", array=high),
+        fits.Column(
+            name="EARTHANG", format="D", unit="deg", array=values["EARTHANG"]
+        ),
+        fits.Column(name="VITLMISS", format="D", array=values["VITLMISS"]),
+    ]
 
 
 def numeric_cards(hdulist, comments, kind=float):

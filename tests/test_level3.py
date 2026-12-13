@@ -18,6 +18,7 @@ from pandorafits.level3 import (
     BACKGROUND_ERROR,
     FILLED,
     HIGH_BACKGROUND,
+    JITTER_SPLIT,
     MAX_FILL,
     MAX_OFFSET,
     MIN_CAPTURED,
@@ -32,6 +33,7 @@ from pandorafits.level3 import (
     high_background,
     nirda_quality,
     nirda_spectra_hdus,
+    pointing_jitter,
     readout_cards,
     visda_quality,
 )
@@ -695,6 +697,10 @@ def test_frame_columns():
         "BACKGROUND",
         "POSX",
         "POSY",
+        "JITLO",
+        "JITHI",
+        "EARTHANG",
+        "VITLMISS",
     ]
     # The trace centroid is the flux-weighted trace column over the
     # extracted rows; its width is the trace sigma.
@@ -708,8 +714,11 @@ def test_frame_columns():
     assert np.allclose(
         frames["BACKGROUND"], np.median(nirda["BACKGROUND"].data, axis=1)
     )
-    # Without VECTORS there is no predicted position.
+    # Without VECTORS there is no predicted position, and without
+    # ASTROMETRY no jitter.
     assert np.isnan(frames["POSX"]).all() and np.isnan(frames["POSY"]).all()
+    for name in ("JITLO", "JITHI", "EARTHANG", "VITLMISS"):
+        assert np.isnan(frames[name]).all()
 
     frames = level3["VISDA_FRAMES"].data
     assert frames.columns.names[3:] == [
@@ -727,6 +736,10 @@ def test_frame_columns():
         "BACKGROUND",
         "POSX",
         "POSY",
+        "JITLO",
+        "JITHI",
+        "EARTHANG",
+        "VITLMISS",
     ]
     # The star's jitter, drawn first in `visda_hdus`.
     rng = np.random.default_rng(0)
@@ -759,6 +772,48 @@ def test_frame_columns():
     assert np.allclose(flux["WIDTH"], 2.60, atol=0.03)
     assert np.allclose(flux["CORE5"], 0.956, atol=0.01)
     assert np.allclose(flux["CAPTURED"], 1, atol=0.01)
+
+
+def test_pointing_jitter():
+    # 5 Hz attitude samples over 60 s with a slow 0.1 Hz drift (2 arcsec
+    # amplitude, in Dec) and fast white noise (0.3 arcsec rms, in RA).
+    rng = np.random.default_rng(1)
+    seconds = np.arange(0, 60, 0.2)
+    dec0 = 30.0
+    slow = 2.0 * np.sin(2 * np.pi * 0.1 * seconds)
+    fast = rng.normal(0, 0.3, len(seconds))
+    ra = 120 + fast / 3600 / np.cos(np.radians(dec0))
+    dec = dec0 + slow / 3600
+    roll = np.full(len(seconds), 33.0)
+    starts = np.arange(0, 55, 5.0)
+    low, high = pointing_jitter(seconds, ra, dec, roll, starts, starts + 5)
+    # The running mean over 1 / JITTER_SPLIT s takes 5 samples: the fast
+    # noise leaves 0.3 sqrt(4 / 5) about it, the drift almost nothing.
+    assert JITTER_SPLIT == 1.0
+    assert np.isclose(np.median(high), 0.3 * np.sqrt(0.8), rtol=0.15)
+    # The drift over 5 s (a 10 s period) moves the smoothed offsets by
+    # about 1.4 arcsec rms; the smoothed noise adds 0.3 / sqrt(5).
+    expected = np.array(
+        [np.std(slow[(seconds >= s) & (seconds < s + 5)]) for s in starts]
+    )
+    assert np.allclose(low, np.hypot(expected, 0.3 / np.sqrt(5)), atol=0.15)
+    # A single-sample glitch is left out; a window without samples is NaN.
+    ra[100] += 0.1
+    low2, high2 = pointing_jitter(
+        seconds,
+        ra,
+        dec,
+        roll,
+        np.append(starts, 100.0),
+        np.append(starts, 100) + 5,
+    )
+    assert np.allclose(high2[:-1], high, atol=0.05)
+    assert np.isnan(low2[-1]) and np.isnan(high2[-1])
+    # Zeros (no solution) are not samples.
+    zeros = ra.copy()
+    zeros[: len(seconds) // 2] = 0
+    low3, _ = pointing_jitter(seconds, zeros, dec, roll, starts, starts + 5)
+    assert np.isnan(low3[:5]).all() and np.isfinite(low3[-5:]).all()
 
 
 def test_frame_quality():
