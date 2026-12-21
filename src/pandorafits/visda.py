@@ -41,8 +41,9 @@ def _finite_median(data):
     return result
 
 
-def _background_mask(thumb, source, eligible):
+def _background_mask(data, source, eligible):
     """Normalize off source, then apply the stricter sky eligibility mask."""
+    thumb = _finite_median(data)
     valid = ~source & np.isfinite(thumb)
     empty = np.zeros_like(eligible)
     if not valid.any() or min(thumb.shape) < 2:
@@ -55,8 +56,19 @@ def _background_mask(thumb, source, eligible):
         return empty
     scale = 1.486 * np.median(samples)
     if scale == 0:
-        # A constant field needs no rejection. A zero scale alone is insufficient.
-        return eligible & valid if np.all(centered[valid] == 0) else empty
+        if not np.all(centered[valid] == 0):
+            # Gaps can give a spatially flat sky different temporal medians.
+            # Require exact agreement with a common sky pixel in every
+            # sampled exposure. Disjoint footprints could hide a real step.
+            values = data[:, valid]
+            finite = np.isfinite(values)
+            shared = eligible[valid] & finite[finite.any(axis=1)].all(axis=0)
+            if not shared.any():
+                return empty
+            reference = values[:, np.argmax(shared), None]
+            if np.any(finite & (values != reference)):
+                return empty
+        return eligible & valid
     if not np.isfinite(scale):
         return empty
     return eligible & valid & (centered / scale < 5)
@@ -456,9 +468,7 @@ class VISDALevel1HDUList(VISDALevel0HDUList):
     def get_bkg(self):
         """Return one sky rate per exposure, or NaN where unavailable."""
         d = self["SCIENCE"].data
-        bkgaper = _background_mask(
-            _finite_median(d), self.aperture, self.bkg_aperture
-        )
+        bkgaper = _background_mask(d, self.aperture, self.bkg_aperture)
         return _finite_median(d[:, bkgaper].T)
 
     def __to_l2__(self):

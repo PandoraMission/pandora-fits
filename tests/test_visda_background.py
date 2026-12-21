@@ -49,7 +49,7 @@ def test_issue_25(negative):
     expected = ~source & (image < center + 5 * scale)
     assert np.median(sky) == 20
     assert expected.sum() == 3190
-    actual = _background_mask(image, hdus.aperture, hdus.bkg_aperture)
+    actual = _background_mask(data, hdus.aperture, hdus.bkg_aperture)
     np.testing.assert_array_equal(actual, expected)
     series = np.median(data[:, expected], axis=1)
     np.testing.assert_allclose(series, [18.4] * 3)
@@ -80,7 +80,7 @@ def test_gradient_and_additive_shift(width, offset):
         shifted = scene(data + shift, aperture, quality)
         before = [h.data.copy() for h in shifted[1:]]
         mask = _background_mask(
-            image + shift, shifted.aperture, shifted.bkg_aperture
+            data + shift, shifted.aperture, shifted.bkg_aperture
         )
         np.testing.assert_array_equal(mask, expected)
         np.testing.assert_array_equal(shifted.get_bkg(), series + shift)
@@ -128,7 +128,27 @@ def test_unsupported_sky(case):
     np.testing.assert_array_equal(result, [np.nan] * 3)
 
 
-@pytest.mark.parametrize("missing", ["none", "one", "all"])
+def inspected_scene(data, aperture):
+    hdus = scene(data, aperture)
+    time = 2460000.0 + np.arange(len(data)) / 86400
+    hdus.append(fits.ImageHDU(time, name="TIME"))
+    dt = fits.ImageHDU(np.ones(len(data)), name="EXPTIME")
+    dt.header["UNIT"] = "second"
+    hdus.append(dt)
+    fields = ["target_sep", "avg_ra", "avg_dec", "err_ra", "err_dec"]
+    vectors = np.zeros(len(data), dtype=[(f, float) for f in fields])
+    vectors["err_ra"] = 1 / 3600
+    hdus.append(fits.BinTableHDU(vectors, name="VECTORS"))
+    hdus._append_background()
+    BackgroundInspector(hdus).score()
+    SNRInspector(hdus).score()
+    return hdus
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["none", "one", "all", "flat_pixel", "varying_pixel", "source_pixel"],
+)
 def test_background_roundtrip(tmp_path, missing):
     aperture = np.zeros((10, 10), dtype=int)
     aperture[4:6, 4:6] = 2
@@ -137,20 +157,18 @@ def test_background_roundtrip(tmp_path, missing):
         sky[2] = np.nan
     if missing == "all":
         sky[:] = np.nan
+    if missing in ("flat_pixel", "source_pixel"):
+        sky[:] = 3
     data = sky[:, None, None] + 50 * aperture
-    hdus = scene(data, aperture)
-    time = 2460000.0 + np.arange(len(sky)) / 86400
-    hdus.append(fits.ImageHDU(time, name="TIME"))
-    dt = fits.ImageHDU(np.ones(len(sky)), name="EXPTIME")
-    dt.header["UNIT"] = "second"
-    hdus.append(dt)
-    fields = ["target_sep", "avg_ra", "avg_dec", "err_ra", "err_dec"]
-    vectors = np.zeros(len(sky), dtype=[(f, float) for f in fields])
-    hdus.append(fits.BinTableHDU(vectors, name="VECTORS"))
-    hdus._append_background()
-    BackgroundInspector(hdus).score()
-    SNRInspector(hdus).score()
+    if missing in ("flat_pixel", "varying_pixel"):
+        data[2, 0, 0] = np.nan
+    if missing == "source_pixel":
+        data[2, 4, 4] = np.nan
+    original = data.copy()
+    hdus = inspected_scene(data, aperture)
+    np.testing.assert_array_equal(data, original)
     np.testing.assert_array_equal(hdus["BACKGROUND"].data, sky)
+    time = 2460000.0 + np.arange(len(sky)) / 86400
     path = tmp_path / "synthetic.fits"
     hdus.writeto(path)
     with fits.open(path) as saved:
@@ -168,8 +186,56 @@ def test_background_roundtrip(tmp_path, missing):
                 assert value is None
             else:
                 assert value == pytest.approx(np.nanpercentile(sky, p))
-        if missing != "none":
+        assert header["PRECSN"] == pytest.approx(1)
+        assert header["EXPTIME0"] == 1
+        if missing in ("one", "all"):
             for key in ("LC_MED", "LC_MAD", "MAX_PIX"):
                 assert header[key] is None
         else:
             assert header["LC_MED"] == 400
+            assert header["LC_MAD"] == 0
+            assert header["MAX_PIX"] == 100
+
+
+def test_zero_scale_requires_evidence_of_uniform_sky():
+    aperture = np.zeros((10, 10), dtype=int)
+    data = np.full((5, 10, 10), np.nan)
+    data[:3, :, :5] = 1
+    data[3:, :, 5:] = 2
+    # Disjoint coverage cannot distinguish a temporal change from a step.
+    assert np.isnan(scene(data, aperture).get_bkg()).all()
+    data[:, 0, 0] = [1, 1, 1, 2, 2]
+    data[3, 0, 9] = np.nextafter(2.0, 3.0)
+    # Even a single real difference rules out exact spatial uniformity.
+    assert np.isnan(scene(data, aperture).get_bkg()).all()
+
+
+def test_incomplete_source_does_not_bridge_gaps():
+    aperture = np.zeros((10, 10), dtype=int)
+    aperture[4:6, 4:6] = 2
+    data = np.full((5, 10, 10), 3.0)
+    data[:, 4:6, 4:6] += np.arange(100, 105)[:, None, None]
+    data[1::2, 4, 4] = np.inf
+    header = inspected_scene(data, aperture)[0].header
+    assert header["LC_MED"] == 408
+    assert header["LC_MAD"] is None
+    assert header["MAX_PIX"] == 102
+
+    data[:, 4, 4] = np.nan
+    header = inspected_scene(data, aperture)[0].header
+    for key in ("LC_MED", "LC_MAD", "MAX_PIX"):
+        assert header[key] is None
+
+
+def test_no_adjacent_sky_samples():
+    aperture = np.zeros((10, 10), dtype=int)
+    aperture[4:6, 4:6] = 2
+    data = np.full((5, 10, 10), np.nan)
+    data[:, 4:6, 4:6] = 103
+    data[::2, 0, :2] = 3
+    data[1::2, 1, :2] = 3
+    hdus = inspected_scene(data, aperture)
+    np.testing.assert_array_equal(hdus["BACKGROUND"].data, [3] * 5)
+    assert hdus[0].header["LC_MED"] is None
+    assert hdus[0].header["LC_MAD"] is None
+    assert hdus[0].header["MAX_PIX"] == 100

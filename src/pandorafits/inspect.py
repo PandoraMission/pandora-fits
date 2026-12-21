@@ -318,6 +318,36 @@ class DetectorTemperatureInspector(Inspector):
 
 
 class SNRInspector(Inspector):
+    def _visda_scores(self, k):
+        sky = self.hdulist["BACKGROUND"].data
+        if not np.isfinite(sky).all():
+            return None, None, None
+        if not k.any():
+            return 0, 0, 0
+
+        f = self.hdulist["SCIENCE"].data - sky[:, None, None]
+        f[~np.isfinite(f)] = np.nan
+        source = f[:, self.hdulist.aperture]
+        if not source.shape[1] or np.isnan(source[k]).all(axis=0).any():
+            # A permanently missing pixel could silently shrink the aperture.
+            return None, None, None
+        max_pix = np.nanmedian(source[k], axis=0).max()
+
+        # Difference first so a missing sample breaks both adjacent pairs.
+        delta = np.diff(f[:, self.hdulist.bkg_aperture], axis=0)
+        if not np.isfinite(delta).any():
+            return None, None, max_pix
+        bkg_mad = np.nanmedian(np.abs(delta / np.sqrt(2)))
+        selected = np.nanmedian(source, axis=0) > bkg_mad * 10
+        # Keep a fixed aperture. An incomplete sum stays missing.
+        lc = source[:, selected].sum(axis=1)[k]
+        lc_med = np.nanmedian(lc) if np.isfinite(lc).any() else None
+        diff = np.diff(lc)
+        lc_mad = None
+        if np.isfinite(diff).any():
+            lc_mad = np.nanmedian(np.abs(diff / np.sqrt(2))) * 1.486
+        return lc_med, lc_mad, max_pix
+
     def calculate(self):
         df = Table(self.hdulist["VECTORS"].data).to_pandas()
         k = np.abs(
@@ -330,25 +360,9 @@ class SNRInspector(Inspector):
         k &= np.isfinite(self.hdulist["VECTORS"].data["avg_ra"]) & np.isfinite(
             self.hdulist["VECTORS"].data["avg_dec"]
         )
-        visda = self.hdulist.instrument == "VISDA"
-        missing_sky = (
-            visda and not np.isfinite(self.hdulist["BACKGROUND"].data).all()
-        )
-        if visda and not missing_sky:
-            f = (
-                self.hdulist["SCIENCE"].data
-                - self.hdulist["BACKGROUND"].data[:, None, None]
-            )
-            bkg_mad = np.median(
-                np.abs(
-                    np.diff(f[:, self.hdulist.bkg_aperture], axis=0)
-                    / np.sqrt(2)
-                )
-            )
-            a = self.hdulist.aperture
-            a &= np.median(f, axis=0) > bkg_mad * 10
-            lc = f[:, a].sum(axis=1)
-        elif not visda:
+        if self.hdulist.instrument == "VISDA":
+            lc_med, lc_mad, max_pix_val = self._visda_scores(k)
+        else:
             f = (
                 self.hdulist["SCIENCE"].data
                 - self.hdulist["BACKGROUND"].data[:, :, None]
@@ -362,20 +376,18 @@ class SNRInspector(Inspector):
                 self.hdulist.time.jd[0] + (5 / (24 * 60))
             )
 
-        if missing_sky:
-            # A gap invalidates the temporal differences and aperture cut.
-            lc_med = lc_mad = max_pix_val = None
-        elif not k.any():
-            lc_med = 0
-            lc_mad = 0
-            max_pix_val = 0
-
-        else:
-            lc_med = np.nanmedian(lc[k])
-            lc_mad = np.nanmedian(np.abs(np.diff(lc[k]) / np.sqrt(2))) * 1.486
-            max_pix_val = np.nanmedian(
-                f[k][:, self.hdulist.aperture], axis=0
-            ).max()
+            if not k.any():
+                lc_med = 0
+                lc_mad = 0
+                max_pix_val = 0
+            else:
+                lc_med = np.nanmedian(lc[k])
+                lc_mad = (
+                    np.nanmedian(np.abs(np.diff(lc[k]) / np.sqrt(2))) * 1.486
+                )
+                max_pix_val = np.nanmedian(
+                    f[k][:, self.hdulist.aperture], axis=0
+                ).max()
         precision = 0
         if k.any():
             precision = (
