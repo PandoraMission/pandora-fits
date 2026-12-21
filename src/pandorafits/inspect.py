@@ -111,9 +111,15 @@ class BackgroundInspector(Inspector):
     """
 
     def calculate(self):
-        bkg10, bkg50, bkg90 = np.nanpercentile(
-            self.hdulist["BACKGROUND"].data.ravel(), [10, 50, 90]
-        )
+        sky = self.hdulist["BACKGROUND"].data.ravel()
+        if (
+            getattr(self.hdulist, "instrument", None) == "VISDA"
+            and not np.isfinite(sky).any()
+        ):
+            # FITS header cards can be undefined but cannot contain NaN.
+            bkg10 = bkg50 = bkg90 = None
+        else:
+            bkg10, bkg50, bkg90 = np.nanpercentile(sky, [10, 50, 90])
         return [
             fits.Card(
                 "BKG10",
@@ -324,7 +330,11 @@ class SNRInspector(Inspector):
         k &= np.isfinite(self.hdulist["VECTORS"].data["avg_ra"]) & np.isfinite(
             self.hdulist["VECTORS"].data["avg_dec"]
         )
-        if self.hdulist.instrument == "VISDA":
+        visda = self.hdulist.instrument == "VISDA"
+        missing_sky = (
+            visda and not np.isfinite(self.hdulist["BACKGROUND"].data).all()
+        )
+        if visda and not missing_sky:
             f = (
                 self.hdulist["SCIENCE"].data
                 - self.hdulist["BACKGROUND"].data[:, None, None]
@@ -338,7 +348,7 @@ class SNRInspector(Inspector):
             a = self.hdulist.aperture
             a &= np.median(f, axis=0) > bkg_mad * 10
             lc = f[:, a].sum(axis=1)
-        else:
+        elif not visda:
             f = (
                 self.hdulist["SCIENCE"].data
                 - self.hdulist["BACKGROUND"].data[:, :, None]
@@ -352,11 +362,13 @@ class SNRInspector(Inspector):
                 self.hdulist.time.jd[0] + (5 / (24 * 60))
             )
 
-        if not k.any():
+        if missing_sky:
+            # A gap invalidates the temporal differences and aperture cut.
+            lc_med = lc_mad = max_pix_val = None
+        elif not k.any():
             lc_med = 0
             lc_mad = 0
             max_pix_val = 0
-            precision = 0
 
         else:
             lc_med = np.nanmedian(lc[k])
@@ -364,6 +376,8 @@ class SNRInspector(Inspector):
             max_pix_val = np.nanmedian(
                 f[k][:, self.hdulist.aperture], axis=0
             ).max()
+        precision = 0
+        if k.any():
             precision = (
                 np.nanmedian(np.hypot(df.err_ra[k], df.err_dec[k])) * 3600
             )
