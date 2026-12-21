@@ -16,7 +16,12 @@ from astropy.time import Time
 from pandoraref import __version__ as prversion
 
 from . import __version__, logger
-from .database import AstrometryDataBase, Level0DataBase
+from .database import (
+    AstrometryDataBase,
+    EngineeringDataBase,
+    Level0DataBase,
+    PayloadDataBase,
+)
 
 
 class ProcessingMixins:
@@ -219,6 +224,32 @@ class ProcessingMixins:
         self.append(tab)
         self[0].header["COMMENT"] = "Appended Vectors."
         logger.info("Appended vectors.")
+
+    def _append_eng(self):
+        time_range = (self.start_time.jd - 0.00001, self.end_time.jd + 0.00001)
+        with EngineeringDataBase() as db:
+            df = db.to_pandas(
+                time_range=time_range,
+            )
+
+        tab = fits.convenience.table_to_hdu(
+            Table.from_pandas(df.fillna(np.nan))
+        )
+        tab.header.extend(fits.Header([("EXTNAME", "BUS", "")]))
+        self.append(tab)
+
+        with PayloadDataBase() as db:
+            df = db.to_pandas(
+                time_range=time_range,
+            )
+
+        tab = fits.convenience.table_to_hdu(
+            Table.from_pandas(df.fillna(np.nan))
+        )
+        tab.header.extend(fits.Header([("EXTNAME", "PAYLOAD", "")]))
+        self.append(tab)
+        self[0].header["COMMENT"] = "Appended Payload Engineering."
+        logger.info("Appended Payload Engineering.")
 
     def _append_error_extension(self):
         """Procedure to make error extension, specific to VISDALevel1HDUList."""
@@ -543,6 +574,7 @@ class ProcessingMixins:
             # vectors update wcs
             new._append_wcs()
             new._append_quality()
+            new._append_eng()
 
         elif "NIRDALevel1HDUList" in new.__class__.__name__:
             new = new.difference_sample()
@@ -550,6 +582,7 @@ class ProcessingMixins:
             # vectors update wcs
             new._append_wcs()
             new._append_quality()
+            new._append_eng()
             new._append_wavelength()
 
         new._append_aperture_extension()

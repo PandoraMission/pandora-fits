@@ -249,12 +249,7 @@ class LevelEDataBase(DataBaseMixins):
             )
             return pd.DataFrame(columns=columns)
         adf = (
-            df[k][
-                [
-                    "jd",
-                    "lvlfilepath",
-                ]
-            ]
+            df[k][["jd", "lvlfilepath", "pfsoftver"]]
             .copy()
             .reset_index(drop=True)
         )
