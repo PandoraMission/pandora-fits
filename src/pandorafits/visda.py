@@ -28,6 +28,52 @@ __all__ = [
 ]
 
 
+def _finite_median(data):
+    """Median along the first axis, leaving unsupported samples as NaN."""
+    finite = np.isfinite(data)
+    if len(data) and finite.all():
+        return np.median(data, axis=0)
+    result = np.full(data.shape[1:], np.nan)
+    supported = finite.any(axis=0)
+    if supported.any():
+        values = np.where(finite[:, supported], data[:, supported], np.nan)
+        result[supported] = np.nanmedian(values, axis=0)
+    return result
+
+
+def _background_mask(data, source, eligible):
+    """Normalize off source, then apply the stricter sky eligibility mask."""
+    thumb = _finite_median(data)
+    valid = ~source & np.isfinite(thumb)
+    empty = np.zeros_like(eligible)
+    if not valid.any() or min(thumb.shape) < 2:
+        return empty
+
+    centered = thumb - np.median(thumb[valid])
+    gradient = np.hypot(*np.gradient(centered * np.sqrt(2)))
+    samples = gradient[~source & np.isfinite(gradient)]
+    if not samples.size:
+        return empty
+    scale = 1.486 * np.median(samples)
+    if scale == 0:
+        if not np.all(centered[valid] == 0):
+            # Gaps can give a spatially flat sky different temporal medians.
+            # Require exact agreement with a common sky pixel in every
+            # sampled exposure. Disjoint footprints could hide a real step.
+            values = data[:, valid]
+            finite = np.isfinite(values)
+            shared = eligible[valid] & finite[finite.any(axis=1)].all(axis=0)
+            if not shared.any():
+                return empty
+            reference = values[:, np.argmax(shared), None]
+            if np.any(finite & (values != reference)):
+                return empty
+        return eligible & valid
+    if not np.isfinite(scale):
+        return empty
+    return eligible & valid & (centered / scale < 5)
+
+
 @register_hdulist(
     lambda h: (
         h
@@ -420,16 +466,10 @@ class VISDALevel1HDUList(VISDALevel0HDUList):
         return (self["APERTURE"].data == 0) & (self["QUALITY"].data == 0)
 
     def get_bkg(self):
+        """Return one sky rate per exposure, or NaN where unavailable."""
         d = self["SCIENCE"].data
-        thumb = np.median(d, axis=0)
-        thumb -= np.median(np.ma.masked_array(thumb, self.aperture))
-        thumb /= 1.486 * np.nanmedian(
-            np.ma.masked_array(
-                np.hypot(*np.gradient(thumb * np.sqrt(2))), self.aperture
-            )
-        )
-        bkgaper = (thumb < 5) & (self.bkg_aperture)
-        return np.nanmedian(self["SCIENCE"].data[:, bkgaper], axis=1)
+        bkgaper = _background_mask(d, self.aperture, self.bkg_aperture)
+        return _finite_median(d[:, bkgaper].T)
 
     def __to_l2__(self):
         return VISDALevel2HDUList(self)

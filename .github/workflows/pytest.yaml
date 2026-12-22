@@ -24,4 +24,4 @@ jobs:
         poetry install --with dev --extras database
     - name: Test with pytest
       run: |
-         poetry run pytest src tests/test_init.py
+         poetry run pytest src tests/test_init.py tests/test_visda_background.py
